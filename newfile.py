@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import datetime
+import io
 import json
 import logging
 import os
@@ -99,6 +100,7 @@ DEFAULT_DATA = {
     "sticky": {},
     "reaction_roles": {},
     "backups": {},
+    "tickets": {},
 }
 
 
@@ -189,8 +191,12 @@ _connect_database()
 db = load_data()
 
 
+def is_bot_owner(user_id: Optional[int]) -> bool:
+    return user_id is not None and user_id in db.get("owners", [])
+
+
 def has_noprefix(user_id: int) -> bool:
-    if user_id in db.get("owners", []):
+    if is_bot_owner(user_id):
         return True
     entry = db.get("noprefix", {}).get(str(user_id))
     if not entry:
@@ -211,7 +217,7 @@ def is_owner_or_os(ctx_or_inter) -> bool:
     guild = getattr(ctx_or_inter, "guild", None)
     if not author:
         return False
-    if author.id in db.get("owners", []):
+    if is_bot_owner(author.id):
         return True
     if guild and author.id == guild.owner_id:
         return True
@@ -223,7 +229,7 @@ def is_owner_or_os(ctx_or_inter) -> bool:
 def can_moderate_target(guild: discord.Guild, actor: discord.Member, member: discord.Member) -> tuple[bool, str]:
     if member.id == guild.owner_id:
         return False, "The server owner cannot be moderated."
-    if actor.id != guild.owner_id and actor.id not in db.get("owners", []) and member.top_role >= actor.top_role:
+    if actor.id != guild.owner_id and not is_bot_owner(actor.id) and member.top_role >= actor.top_role:
         return False, "Target member has an equal or higher role than you."
     if not guild.me or member.top_role >= guild.me.top_role:
         return False, "My highest role must be above the target member's role."
@@ -271,6 +277,8 @@ COMMAND_ALIASES = {
     "userinfo": "userinfo",
     "serverinfo": "serverinfo",
     "roleinfo": "roleinfo",
+    "give": "give",
+    "ticket": "ticket",
 }
 
 
@@ -319,6 +327,8 @@ class AllRounderBot(commands.Bot):
         )
 
     async def setup_hook(self):
+        self.add_view(TicketPanelView())
+        self.add_view(TicketControlView())
         guild_id = os.getenv("GUILD_ID")
         if guild_id and guild_id.strip().isdigit():
             guild = discord.Object(id=int(guild_id.strip()))
@@ -342,9 +352,9 @@ HELP_CATEGORIES = {
         "• **No-Prefix (Granted / Owner)**: CAPITAL & small, Server & DM",
         [
             ("Security & Owner", "`antinuke`, `wl`, `unwl`, `extraowner`, `noprefix`"),
-            ("Moderation & DM", "`warn`, `warnremove`, `strike`, `strikeremove`, `nick`, `purge`, `slowmode`, `dm`, `dm_all`, `ban`, `kick`, `timeout`"),
-            ("Roles & Auto", "`autobotrole`, `autorole`, `reactionrole`, `autoresponder`"),
-            ("Server & Backup", "`serverprofile`, `backup`, `sticky`, `counting`, `lock`, `unlock`"),
+            ("Moderation & DM", "`warn`, `warnremove`, `strike`, `strikeremove`, `nick`, `purge`, `slowmode`, `dm` *(Owner)*, `dm_all` *(Owner)*, `ban`, `kick`, `timeout`"),
+            ("Roles & Auto", "`give`, `autobotrole`, `autorole`, `reactionrole`, `autoresponder`"),
+            ("Server, Backup & Tickets", "`ticket`, `serverprofile`, `backup`, `sticky`, `counting`, `lock`, `unlock`"),
             ("Emoji & Utility", "`emoji_add`, `emojidelete`, `say`, `snipe`, `userinfo`, `serverinfo`, `roleinfo`, `ping`, `help`"),
         ],
     ),
@@ -360,18 +370,19 @@ HELP_CATEGORIES = {
     ),
     "moderation": (
         "Moderation & DM",
-        "Discipline members, clean channels, and send direct messages safely.",
+        "Discipline members, clean channels, and send direct messages (DM is Bot Owner only).",
         [
             ("Warnings & Strikes", "`:warn @user [reason]` • `:warnremove @user` • `:strike @user [reason]` • `:strikeremove @user`"),
             ("Punishments", "`:ban @user [reason]` • `:kick @user [reason]` • `:timeout @user <duration> [reason]`"),
             ("Chat & Nick", "`:nick @user <name>` • `:purge <1-1000>` • `:slowmode <seconds>`"),
-            ("Direct Messages", "`:dm @user <message>` • `:dm_all <message>` • `/dm user` • `/dm all`"),
+            ("Direct Messages (Bot Owner Only)", "`:dm @user <message>` • `:dm_all <message>` • `/dm user` • `/dm all`"),
         ],
     ),
     "roles": (
         "Roles & Automation",
-        "Automated role assignment, reaction roles, and keyword responders.",
+        "Give/toggle roles, automated role assignment, reaction roles, and keyword responders.",
         [
+            ("Role Assignment", "`:give <user> <role>` • `give <user> <role>` • `/roles give`"),
             ("Auto-Roles", "`:autobotrole @role` • `:autorole @role` • `/roles auto_bot` • `/roles auto_user`"),
             ("Reaction Roles", "`:reactionrole add <msg_id> <emoji> @role` • `/roles reaction_add`"),
             ("Auto-Responder", "`:autoresponder add|delete|list <trigger> [reply]` • `/roles responder_add`"),
@@ -385,6 +396,14 @@ HELP_CATEGORIES = {
             ("Sticky Messages", "`:sticky set <text>` • `:sticky clear` • `/server sticky_set` • `/server sticky_clear`"),
             ("Backups", "`:backup create` • `:backup view` • `/server backup_create` • `/server backup_view`"),
             ("Locks & Profile", "`:lock` • `:unlock` • `:serverprofile set|view [bio]` • `/server lock` • `/server unlock`"),
+        ],
+    ),
+    "tickets": (
+        "Ticket System",
+        "Locked private ticket channels, reason modal, claim, transcript, and close confirmation.",
+        [
+            ("Setup & Panel", "`:ticket setup #logs @support` • `:ticket panel` • `/ticket setup` • `/ticket panel`"),
+            ("Manage Tickets", "`:ticket add @user` • `:ticket remove @user` • `:ticket close` • `/ticket add` • `/ticket close`"),
         ],
     ),
     "emoji": (
@@ -415,8 +434,9 @@ class HelpSelect(discord.ui.Select):
             discord.SelectOption(label="Overview", value="overview", description="All categories at a glance"),
             discord.SelectOption(label="Security & Owner", value="security", description="Anti-Nuke, WL, Extra Owner, No-Prefix"),
             discord.SelectOption(label="Moderation & DM", value="moderation", description="Warn, Strike, Ban, Kick, Timeout, DM"),
-            discord.SelectOption(label="Roles & Automation", value="roles", description="Auto-Role, Reaction Roles, Responder"),
+            discord.SelectOption(label="Roles & Automation", value="roles", description="Give, Auto-Role, Reaction Roles, Responder"),
             discord.SelectOption(label="Server & Backup", value="server", description="Counting, Sticky, Backup, Lock"),
+            discord.SelectOption(label="Tickets", value="tickets", description="Setup, Panel, Claim, Transcript, Close"),
             discord.SelectOption(label="Emoji & Utility", value="emoji", description="Emoji Add/Delete, Snipe, Info, Ping"),
         ]
         super().__init__(placeholder="Choose a command category...", options=options)
@@ -439,17 +459,287 @@ class HelpGUIView(discord.ui.View):
             return await interaction.response.send_message(f"{CROSS} Only the requester can use this button.", ephemeral=True)
         await interaction.response.edit_message(embed=build_help_embed("overview"), view=self)
 
-    @discord.ui.button(label="Security", style=discord.ButtonStyle.danger, row=1)
-    async def sec_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+    @discord.ui.button(label="Tickets", style=discord.ButtonStyle.success, row=1)
+    async def tkt_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.owner_id:
             return await interaction.response.send_message(f"{CROSS} Only the requester can use this button.", ephemeral=True)
-        await interaction.response.edit_message(embed=build_help_embed("security"), view=self)
+        await interaction.response.edit_message(embed=build_help_embed("tickets"), view=self)
 
     @discord.ui.button(label="Mod & DM", style=discord.ButtonStyle.primary, row=1)
     async def mod_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.owner_id:
             return await interaction.response.send_message(f"{CROSS} Only the requester can use this button.", ephemeral=True)
         await interaction.response.edit_message(embed=build_help_embed("moderation"), view=self)
+
+
+# ---------------- Ticket System ----------------
+
+def get_ticket_cfg(guild_id: int) -> dict:
+    gid = str(guild_id)
+    cfg = db["tickets"].setdefault(gid, {})
+    cfg.setdefault("log_channel_id", None)
+    cfg.setdefault("support_role_id", None)
+    cfg.setdefault("category_id", None)
+    cfg.setdefault("counter", 0)
+    cfg.setdefault("active", {})
+    return cfg
+
+
+def is_ticket_staff(member: discord.Member, guild: discord.Guild) -> bool:
+    if is_bot_owner(member.id) or member.id == guild.owner_id or member.guild_permissions.administrator:
+        return True
+    cfg = get_ticket_cfg(guild.id)
+    role_id = cfg.get("support_role_id")
+    return bool(role_id and any(r.id == role_id for r in member.roles))
+
+
+async def _ensure_tickets_category(guild: discord.Guild, cfg: dict) -> Optional[discord.CategoryChannel]:
+    cat_id = cfg.get("category_id")
+    if cat_id:
+        cat = guild.get_channel(cat_id)
+        if isinstance(cat, discord.CategoryChannel):
+            return cat
+    if not guild.me or not guild.me.guild_permissions.manage_channels:
+        return None
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        guild.me: discord.PermissionOverwrite(view_channel=True, manage_channels=True, manage_messages=True),
+    }
+    support_role = guild.get_role(cfg["support_role_id"]) if cfg.get("support_role_id") else None
+    if support_role:
+        overwrites[support_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+    cat = await guild.create_category("Tickets", overwrites=overwrites, reason="Ticket System Category")
+    cfg["category_id"] = cat.id
+    save_data(db)
+    return cat
+
+
+async def _build_transcript_file(channel: discord.TextChannel, ticket_info: dict) -> discord.File:
+    lines = [
+        f"Ticket: #{ticket_info.get('number', '?')} | Channel: #{channel.name}",
+        f"Opener ID: {ticket_info.get('opener_id')} | Claimed By: {ticket_info.get('claimed_by') or 'Unclaimed'}",
+        f"Subject: {ticket_info.get('subject', 'N/A')}",
+        "=" * 60,
+    ]
+    async for msg in channel.history(limit=300, oldest_first=True):
+        ts = msg.created_at.strftime("%Y-%m-%d %H:%M UTC")
+        content = msg.content or ""
+        if msg.attachments:
+            atts = ", ".join(a.url for a in msg.attachments)
+            content = f"{content} [Attachments: {atts}]".strip()
+        lines.append(f"[{ts}] {msg.author.name} ({msg.author.id}): {content}")
+    raw = "\n".join(lines).encode("utf-8")
+    return discord.File(io.BytesIO(raw), filename=f"transcript-{channel.name}.txt")
+
+
+async def _close_ticket_channel(
+    guild: discord.Guild,
+    channel: discord.TextChannel,
+    closed_by: discord.Member,
+    reason: str = "Closed",
+) -> tuple[bool, str]:
+    cfg = get_ticket_cfg(guild.id)
+    active = cfg.get("active", {})
+    info = active.get(str(channel.id))
+    if not info:
+        return False, f"{CROSS} This channel is not an active ticket."
+
+    log_ch = guild.get_channel(cfg["log_channel_id"]) if cfg.get("log_channel_id") else None
+    if isinstance(log_ch, discord.TextChannel):
+        try:
+            t_file = await _build_transcript_file(channel, info)
+            embed = discord.Embed(title=f"Ticket #{info.get('number')} Closed", color=discord.Color.orange())
+            embed.add_field(name="Opener", value=f"<@{info.get('opener_id')}>", inline=True)
+            embed.add_field(name="Closed By", value=closed_by.mention, inline=True)
+            embed.add_field(name="Claimed By", value=f"<@{info['claimed_by']}>" if info.get("claimed_by") else "None", inline=True)
+            embed.add_field(name="Reason", value=reason[:500], inline=False)
+            await log_ch.send(embed=embed, file=t_file)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    active.pop(str(channel.id), None)
+    save_data(db)
+
+    try:
+        await channel.delete(reason=f"Ticket closed by {closed_by.name}: {reason}")
+        return True, f"{TICK} Ticket closed."
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        return False, f"{CROSS} Failed to delete ticket channel: {exc}"
+
+
+class TicketReasonModal(discord.ui.Modal, title="Create a Support Ticket"):
+    subject = discord.ui.TextInput(
+        label="Subject / Issue",
+        placeholder="e.g. Role issue, billing, report...",
+        max_length=120,
+        required=True,
+    )
+    details = discord.ui.TextInput(
+        label="Details",
+        style=discord.TextStyle.paragraph,
+        placeholder="Describe your issue clearly...",
+        max_length=800,
+        required=False,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member):
+            return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        if not guild.me or not guild.me.guild_permissions.manage_channels:
+            return await interaction.response.send_message(f"{CROSS} Missing Manage Channels permission.", ephemeral=True)
+
+        cfg = get_ticket_cfg(guild.id)
+        for info in cfg.get("active", {}).values():
+            if info.get("opener_id") == interaction.user.id:
+                existing_ch = guild.get_channel(int(info.get("channel_id", 0)))
+                if isinstance(existing_ch, discord.TextChannel):
+                    return await interaction.response.send_message(
+                        f"{CROSS} You already have an open ticket: {existing_ch.mention}",
+                        ephemeral=True,
+                    )
+
+        category = await _ensure_tickets_category(guild, cfg)
+        cfg["counter"] = int(cfg.get("counter", 0)) + 1
+        num = cfg["counter"]
+
+        safe_name = re.sub(r"[^a-z0-9-]", "", interaction.user.name.lower())[:16] or "user"
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True, attach_files=True
+            ),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, manage_channels=True, manage_messages=True
+            ),
+        }
+        support_role = guild.get_role(cfg["support_role_id"]) if cfg.get("support_role_id") else None
+        if support_role:
+            overwrites[support_role] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            )
+        for owner_id in db.get("owners", []):
+            owner_member = guild.get_member(owner_id)
+            if owner_member:
+                overwrites[owner_member] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True
+                )
+
+        channel = await guild.create_text_channel(
+            name=f"ticket-{safe_name}-{num:04d}",
+            category=category,
+            overwrites=overwrites,
+            reason=f"Ticket #{num} opened by {interaction.user.name}",
+        )
+
+        cfg["active"][str(channel.id)] = {
+            "channel_id": channel.id,
+            "number": num,
+            "opener_id": interaction.user.id,
+            "claimed_by": None,
+            "subject": self.subject.value.strip(),
+        }
+        save_data(db)
+
+        embed = discord.Embed(
+            title=f"Ticket #{num:04d}",
+            description=f"**Subject:** {self.subject.value.strip()}\n**Details:** {self.details.value.strip() or 'None provided'}",
+            color=discord.Color.green(),
+        )
+        embed.add_field(name="Opened By", value=interaction.user.mention, inline=True)
+        embed.add_field(name="Status", value="Open (Unclaimed)", inline=True)
+
+        mention_text = interaction.user.mention + (f" {support_role.mention}" if support_role else "")
+        await channel.send(content=mention_text, embed=embed, view=TicketControlView())
+        await interaction.response.send_message(f"{TICK} Ticket created: {channel.mention}", ephemeral=True)
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Create Ticket",
+        style=discord.ButtonStyle.green,
+        emoji="🎫",
+        custom_id="ticket_panel_create_v1",
+    )
+    async def create_ticket_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(TicketReasonModal())
+
+
+class TicketConfirmCloseView(discord.ui.View):
+    def __init__(self, channel_id: int):
+        super().__init__(timeout=30)
+        self.channel_id = channel_id
+
+    @discord.ui.button(label="Confirm Close", style=discord.ButtonStyle.danger)
+    async def confirm_close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member):
+            return
+        if not is_ticket_staff(interaction.user, guild):
+            return await interaction.response.send_message(f"{CROSS} Only staff/admin/owner can close tickets.", ephemeral=True)
+        ch = guild.get_channel(self.channel_id)
+        if not isinstance(ch, discord.TextChannel):
+            return
+        await interaction.response.send_message(f"{TICK} Closing ticket and saving transcript...", ephemeral=True)
+        await _close_ticket_channel(guild, ch, interaction.user, "Closed via button")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content=f"{TICK} Close cancelled.", view=None)
+
+
+class TicketControlView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Claim", style=discord.ButtonStyle.primary, custom_id="ticket_claim_v1")
+    async def claim_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member) or not isinstance(interaction.channel, discord.TextChannel):
+            return
+        if not is_ticket_staff(interaction.user, guild):
+            return await interaction.response.send_message(f"{CROSS} Only staff/admin/owner can claim tickets.", ephemeral=True)
+        cfg = get_ticket_cfg(guild.id)
+        info = cfg.get("active", {}).get(str(interaction.channel.id))
+        if not info:
+            return await interaction.response.send_message(f"{CROSS} Ticket metadata not found.", ephemeral=True)
+        info["claimed_by"] = interaction.user.id
+        save_data(db)
+        await interaction.response.send_message(f"{TICK} Ticket claimed by {interaction.user.mention}.")
+
+    @discord.ui.button(label="Transcript", style=discord.ButtonStyle.secondary, custom_id="ticket_transcript_v1")
+    async def transcript_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member) or not isinstance(interaction.channel, discord.TextChannel):
+            return
+        if not is_ticket_staff(interaction.user, guild):
+            return await interaction.response.send_message(f"{CROSS} Only staff/admin/owner can export transcripts.", ephemeral=True)
+        cfg = get_ticket_cfg(guild.id)
+        info = cfg.get("active", {}).get(str(interaction.channel.id))
+        if not info:
+            return await interaction.response.send_message(f"{CROSS} Ticket metadata not found.", ephemeral=True)
+        log_ch = guild.get_channel(cfg["log_channel_id"]) if cfg.get("log_channel_id") else None
+        if not isinstance(log_ch, discord.TextChannel):
+            return await interaction.response.send_message(f"{CROSS} Set a ticket log channel first using `ticket setup #logs`.", ephemeral=True)
+        t_file = await _build_transcript_file(interaction.channel, info)
+        await log_ch.send(content=f"Transcript for {interaction.channel.mention} (by {interaction.user.mention})", file=t_file)
+        await interaction.response.send_message(f"{TICK} Transcript sent to {log_ch.mention}.", ephemeral=True)
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.danger, custom_id="ticket_close_v1")
+    async def close_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member) or not isinstance(interaction.channel, discord.TextChannel):
+            return
+        if not is_ticket_staff(interaction.user, guild):
+            return await interaction.response.send_message(f"{CROSS} Only staff/admin/owner can close tickets.", ephemeral=True)
+        await interaction.response.send_message(
+            "Are you sure you want to close this ticket?",
+            view=TicketConfirmCloseView(interaction.channel.id),
+            ephemeral=True,
+        )
 
 
 async def set_counting_channel(guild: discord.Guild, channel: discord.TextChannel) -> None:
@@ -526,6 +816,30 @@ async def resolve_member(guild: discord.Guild, user_id: int) -> Optional[discord
         return await guild.fetch_member(user_id)
     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
         return None
+
+
+async def toggle_member_role(
+    guild: discord.Guild,
+    actor: discord.Member,
+    member: discord.Member,
+    role: discord.Role,
+) -> tuple[bool, str]:
+    if not is_owner_or_os(actor) and not actor.guild_permissions.manage_roles:
+        return False, f"{CROSS} Manage Roles permission required."
+    if not guild.me or not guild.me.guild_permissions.manage_roles:
+        return False, f"{CROSS} Missing **Manage Roles** permission."
+    if role.managed or role >= guild.me.top_role:
+        return False, f"{CROSS} Role is above my highest role or managed."
+    if actor.id != guild.owner_id and not is_bot_owner(actor.id) and role >= actor.top_role:
+        return False, f"{CROSS} Role is equal to or above your highest role."
+    try:
+        if role in member.roles:
+            await member.remove_roles(role, reason=f"Removed via give by {actor.name}")
+            return True, f"{TICK} Removed **{role.name}** from **{member.name}**."
+        await member.add_roles(role, reason=f"Given via give by {actor.name}")
+        return True, f"{TICK} Given **{role.name}** to **{member.name}**."
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        return False, f"{CROSS} Failed to update role: {exc}"
 
 
 async def send_dm_user(target: discord.User, content: str, sender_name: str) -> tuple[bool, str]:
@@ -661,7 +975,7 @@ async def _record_security_action(guild: discord.Guild, action_key: str, audit_a
         return
     gid, eid = str(guild.id), str(executor.id)
     wl_user = db.get("wl", {}).get(gid, {}).get(eid, {})
-    if wl_user.get(action_key) or executor.id == guild.owner_id or executor.id in db.get("owners", []):
+    if wl_user.get(action_key) or executor.id == guild.owner_id or is_bot_owner(executor.id):
         return
     key = (guild.id, executor.id, action_key)
     q = _antinuke_events[key]
@@ -813,14 +1127,27 @@ async def on_message(message: discord.Message):
     if message.guild:
         gid = str(message.guild.id)
 
-        # 1. Counting channel enforcement
+        # 1. Counting channel enforcement (delete back-to-back user messages + bot warning)
         cnt_cfg = db.get("counting", {}).get(gid)
         if cnt_cfg and cnt_cfg.get("channel_id") == message.channel.id:
             raw = message.content.strip()
             if raw.isdigit():
                 num = int(raw)
                 expected = int(cnt_cfg.get("count", 0)) + 1
-                if num == expected and message.author.id != cnt_cfg.get("last_user_id"):
+                last_uid = cnt_cfg.get("last_user_id")
+
+                if message.author.id == last_uid:
+                    try:
+                        await message.delete()
+                    except (discord.Forbidden, discord.HTTPException):
+                        pass
+                    await message.channel.send(
+                        f"{CROSS} **{message.author.name}** cannot count twice in a row.",
+                        delete_after=4,
+                    )
+                    return
+
+                if num == expected:
                     cnt_cfg["count"] = expected
                     cnt_cfg["last_user_id"] = message.author.id
                     save_data(db)
@@ -830,13 +1157,16 @@ async def on_message(message: discord.Message):
                         await message.add_reaction("✅")
                 else:
                     try:
-                        await message.add_reaction(CROSS)
-                    except discord.HTTPException:
+                        await message.delete()
+                    except (discord.Forbidden, discord.HTTPException):
                         pass
                     cnt_cfg["count"] = 0
                     cnt_cfg["last_user_id"] = None
                     save_data(db)
-                    await message.channel.send(f"{CROSS} Wrong count by **{message.author.name}**. Reset to **0**.")
+                    await message.channel.send(
+                        f"{CROSS} Wrong count by **{message.author.name}** (expected **{expected}**). Reset to **0**.",
+                        delete_after=5,
+                    )
                 return
 
         # 2. Auto-responder & auto-react
@@ -888,6 +1218,66 @@ async def ping_cmd(ctx: commands.Context):
     await ctx.send(f"{TICK} Latency: `{round(bot.latency * 1000)}ms`")
 
 
+@bot.command(name="give")
+@commands.guild_only()
+async def give_cmd(ctx: commands.Context, member: discord.Member, role: discord.Role):
+    _, msg = await toggle_member_role(ctx.guild, ctx.author, member, role)
+    await ctx.send(msg)
+
+
+@bot.command(name="ticket")
+@commands.guild_only()
+async def ticket_cmd(ctx: commands.Context, subcommand: str, target: Optional[discord.Member] = None, role: Optional[discord.Role] = None):
+    sub = subcommand.lower()
+    cfg = get_ticket_cfg(ctx.guild.id)
+
+    if sub == "setup":
+        if not is_owner_or_os(ctx) and not ctx.author.guild_permissions.administrator:
+            return await ctx.send(f"{CROSS} Administrator permission required.")
+        log_ch = ctx.message.channel_mentions[0] if ctx.message.channel_mentions else None
+        sup_role = role or (ctx.message.role_mentions[0] if ctx.message.role_mentions else None)
+        if log_ch:
+            cfg["log_channel_id"] = log_ch.id
+        if sup_role:
+            cfg["support_role_id"] = sup_role.id
+        save_data(db)
+        return await ctx.send(
+            f"{TICK} Ticket config updated. Logs: {log_ch.mention if log_ch else 'Unchanged'} | "
+            f"Support: {sup_role.mention if sup_role else 'Unchanged'}"
+        )
+
+    if sub == "panel":
+        if not is_owner_or_os(ctx) and not ctx.author.guild_permissions.administrator:
+            return await ctx.send(f"{CROSS} Administrator permission required.")
+        embed = discord.Embed(
+            title="Support Tickets",
+            description="Click **Create Ticket** below to open a private, locked ticket channel.",
+            color=discord.Color.blurple(),
+        )
+        await ctx.send(embed=embed, view=TicketPanelView())
+        return
+
+    if sub == "close":
+        if not isinstance(ctx.channel, discord.TextChannel) or not is_ticket_staff(ctx.author, ctx.guild):
+            return await ctx.send(f"{CROSS} Staff/admin/owner only inside a ticket.")
+        _, msg = await _close_ticket_channel(ctx.guild, ctx.channel, ctx.author, "Closed via command")
+        return await ctx.send(msg)
+
+    if sub == "add" and target and isinstance(ctx.channel, discord.TextChannel):
+        if not is_ticket_staff(ctx.author, ctx.guild):
+            return await ctx.send(f"{CROSS} Staff/admin/owner only.")
+        await ctx.channel.set_permissions(target, view_channel=True, send_messages=True, read_message_history=True)
+        return await ctx.send(f"{TICK} Added {target.mention} to ticket.")
+
+    if sub == "remove" and target and isinstance(ctx.channel, discord.TextChannel):
+        if not is_ticket_staff(ctx.author, ctx.guild):
+            return await ctx.send(f"{CROSS} Staff/admin/owner only.")
+        await ctx.channel.set_permissions(target, overwrite=None)
+        return await ctx.send(f"{TICK} Removed {target.mention} from ticket.")
+
+    await ctx.send(f"{CROSS} Usage: `ticket setup #logs @role`, `ticket panel`, `ticket add @user`, `ticket remove @user`, `ticket close`.")
+
+
 @bot.command(name="antinuke")
 @commands.guild_only()
 async def antinuke_cmd(ctx: commands.Context, option: str):
@@ -933,7 +1323,7 @@ async def unwl_cmd(ctx: commands.Context, member: discord.Member):
 @bot.command(name="extraowner")
 @commands.guild_only()
 async def extraowner_cmd(ctx: commands.Context, action: str, member: Optional[discord.Member] = None):
-    if ctx.author.id != ctx.guild.owner_id and ctx.author.id not in db.get("owners", []):
+    if ctx.author.id != ctx.guild.owner_id and not is_bot_owner(ctx.author.id):
         return await ctx.send(f"{CROSS} Only the server owner can manage extra owners.")
     gid = str(ctx.guild.id)
     act = action.lower()
@@ -1106,18 +1496,17 @@ async def nick_cmd(ctx: commands.Context, member: discord.Member, *, nickname: s
 
 @bot.command(name="dm")
 async def dm_cmd(ctx: commands.Context, user: discord.User, *, message: str):
-    if not is_owner_or_os(ctx):
-        if not ctx.guild or not ctx.author.guild_permissions.administrator:
-            return await ctx.send(f"{CROSS} Administrator or Owner permission required.")
-    ok, msg = await send_dm_user(user, message, ctx.author.name)
+    if not is_bot_owner(ctx.author.id):
+        return await ctx.send(f"{CROSS} Only the bot owner can use DM commands.")
+    _, msg = await send_dm_user(user, message, ctx.author.name)
     await ctx.send(msg)
 
 
 @bot.command(name="dm_all", aliases=["dmall"])
 @commands.guild_only()
 async def dm_all_cmd(ctx: commands.Context, *, message: str):
-    if not is_owner_or_os(ctx) and not ctx.author.guild_permissions.administrator:
-        return await ctx.send(f"{CROSS} Administrator permission required.")
+    if not is_bot_owner(ctx.author.id):
+        return await ctx.send(f"{CROSS} Only the bot owner can use DM broadcast commands.")
     status = await ctx.send(f"{TICK} Sending DMs to server members...")
     sent, failed = await send_dm_all(ctx.guild, message, ctx.author.name)
     await status.edit(content=f"{TICK} DM broadcast complete. Sent: **{sent}**, Failed: **{failed}**.")
@@ -1325,21 +1714,91 @@ async def backup_cmd(ctx: commands.Context, action: str = "view"):
     await ctx.send(f"{TICK} Saved at `{b['created_at']}` | Roles: {len(b['roles'])} | Channels: {len(b['channels'])}")
 
 
-# ---------------- Slash Command Groups (Under Discord 100 Limit) ----------------
+# ---------------- Slash Command Groups (Public Responses) ----------------
 
 @bot.tree.command(name="help", description="Open the interactive Command Center GUI")
 async def help_slash(interaction: discord.Interaction):
     await interaction.response.send_message(
         embed=build_help_embed("overview"),
         view=HelpGUIView(interaction.user.id),
-        ephemeral=True,
     )
 
 
 @bot.tree.command(name="ping", description="Check bot latency")
 async def ping_slash(interaction: discord.Interaction):
-    await interaction.response.send_message(f"{TICK} Latency: `{round(bot.latency * 1000)}ms`", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Latency: `{round(bot.latency * 1000)}ms`")
 
+
+ticket_group = app_commands.Group(name="ticket", description="Ticket panel, setup, members, and close")
+
+
+@ticket_group.command(name="setup", description="Set ticket log channel and support role")
+async def ticket_setup_slash(
+    interaction: discord.Interaction,
+    log_channel: Optional[discord.TextChannel] = None,
+    support_role: Optional[discord.Role] = None,
+):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message(f"{CROSS} Server only.")
+    if not is_owner_or_os(interaction) and not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message(f"{CROSS} Administrator permission required.")
+    cfg = get_ticket_cfg(interaction.guild.id)
+    if log_channel:
+        cfg["log_channel_id"] = log_channel.id
+    if support_role:
+        cfg["support_role_id"] = support_role.id
+    save_data(db)
+    await interaction.response.send_message(
+        f"{TICK} Ticket config updated. Logs: {log_channel.mention if log_channel else 'Unchanged'} | "
+        f"Support: {support_role.mention if support_role else 'Unchanged'}"
+    )
+
+
+@ticket_group.command(name="panel", description="Send the Create Ticket panel")
+async def ticket_panel_slash(interaction: discord.Interaction):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message(f"{CROSS} Server only.")
+    if not is_owner_or_os(interaction) and not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message(f"{CROSS} Administrator permission required.")
+    embed = discord.Embed(
+        title="Support Tickets",
+        description="Click **Create Ticket** below to open a private, locked ticket channel.",
+        color=discord.Color.blurple(),
+    )
+    await interaction.response.send_message(embed=embed, view=TicketPanelView())
+
+
+@ticket_group.command(name="add", description="Add a member to the current ticket")
+async def ticket_add_slash(interaction: discord.Interaction, member: discord.Member):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member) or not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message(f"{CROSS} Text channel only.")
+    if not is_ticket_staff(interaction.user, interaction.guild):
+        return await interaction.response.send_message(f"{CROSS} Staff/admin/owner only.")
+    await interaction.channel.set_permissions(member, view_channel=True, send_messages=True, read_message_history=True)
+    await interaction.response.send_message(f"{TICK} Added {member.mention} to ticket.")
+
+
+@ticket_group.command(name="remove", description="Remove a member from the current ticket")
+async def ticket_remove_slash(interaction: discord.Interaction, member: discord.Member):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member) or not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message(f"{CROSS} Text channel only.")
+    if not is_ticket_staff(interaction.user, interaction.guild):
+        return await interaction.response.send_message(f"{CROSS} Staff/admin/owner only.")
+    await interaction.channel.set_permissions(member, overwrite=None)
+    await interaction.response.send_message(f"{TICK} Removed {member.mention} from ticket.")
+
+
+@ticket_group.command(name="close", description="Close the current ticket and log transcript")
+async def ticket_close_slash(interaction: discord.Interaction, reason: str = "Closed"):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member) or not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message(f"{CROSS} Text channel only.")
+    if not is_ticket_staff(interaction.user, interaction.guild):
+        return await interaction.response.send_message(f"{CROSS} Staff/admin/owner only.")
+    ok, msg = await _close_ticket_channel(interaction.guild, interaction.channel, interaction.user, reason)
+    await interaction.response.send_message(msg)
+
+
+bot.tree.add_command(ticket_group)
 
 sec_group = app_commands.Group(name="security", description="Anti-Nuke, whitelist, and extra owner")
 
@@ -1347,7 +1806,7 @@ sec_group = app_commands.Group(name="security", description="Anti-Nuke, whitelis
 @sec_group.command(name="antinuke", description="Enable or disable Anti-Nuke")
 async def sec_antinuke(interaction: discord.Interaction, option: str):
     if not interaction.guild or not is_owner_or_os(interaction):
-        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Owner permission required.")
     gid = str(interaction.guild.id)
     opt = option.lower()
     if opt == "enable":
@@ -1357,48 +1816,48 @@ async def sec_antinuke(interaction: discord.Interaction, option: str):
             log_ch = await interaction.guild.create_text_channel("antinuke-logs", overwrites=overwrites)
         db["antinuke"][gid] = {"enabled": True, "log_channel": log_ch.id}
         save_data(db)
-        await interaction.response.send_message(f"{TICK} Anti-Nuke enabled. Logs: {log_ch.mention}", ephemeral=True)
+        await interaction.response.send_message(f"{TICK} Anti-Nuke enabled. Logs: {log_ch.mention}")
     else:
         db["antinuke"][gid] = {"enabled": False, "log_channel": None}
         save_data(db)
-        await interaction.response.send_message(f"{TICK} Anti-Nuke disabled.", ephemeral=True)
+        await interaction.response.send_message(f"{TICK} Anti-Nuke disabled.")
 
 
 @sec_group.command(name="wl", description="Open whitelist editor for a member")
 async def sec_wl(interaction: discord.Interaction, member: discord.Member):
     if not interaction.guild or not is_owner_or_os(interaction):
-        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Owner permission required.")
     view = WhitelistSelectView(member, interaction.guild.id)
-    await interaction.response.send_message(embed=view.create_embed(interaction.user), view=view, ephemeral=True)
+    await interaction.response.send_message(embed=view.create_embed(interaction.user), view=view)
 
 
 @sec_group.command(name="unwl", description="Remove a member from whitelist")
 async def sec_unwl(interaction: discord.Interaction, member: discord.Member):
     if not interaction.guild or not is_owner_or_os(interaction):
-        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Owner permission required.")
     db.get("wl", {}).get(str(interaction.guild.id), {}).pop(str(member.id), None)
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Removed **{member.name}** from whitelist.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Removed **{member.name}** from whitelist.")
 
 
 @sec_group.command(name="extraowner", description="Set, view, or remove extra owner")
 async def sec_extraowner(interaction: discord.Interaction, action: str, member: Optional[discord.Member] = None):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
-    if interaction.user.id != interaction.guild.owner_id and interaction.user.id not in db.get("owners", []):
-        return await interaction.response.send_message(f"{CROSS} Server owner or bot owner required.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
+    if interaction.user.id != interaction.guild.owner_id and not is_bot_owner(interaction.user.id):
+        return await interaction.response.send_message(f"{CROSS} Server owner or bot owner required.")
     gid = str(interaction.guild.id)
     act = action.lower()
     if act == "set" and member:
         db["extraowner"][gid] = member.id
         save_data(db)
-        return await interaction.response.send_message(f"{TICK} Extra owner set to **{member.name}**.", ephemeral=True)
+        return await interaction.response.send_message(f"{TICK} Extra owner set to **{member.name}**.")
     if act == "remove":
         db.get("extraowner", {}).pop(gid, None)
         save_data(db)
-        return await interaction.response.send_message(f"{TICK} Extra owner removed.", ephemeral=True)
+        return await interaction.response.send_message(f"{TICK} Extra owner removed.")
     eo_id = db.get("extraowner", {}).get(gid)
-    await interaction.response.send_message(f"{TICK} Extra owner ID: `{eo_id}`" if eo_id else f"{CROSS} Not set.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Extra owner ID: `{eo_id}`" if eo_id else f"{CROSS} Not set.")
 
 
 bot.tree.add_command(sec_group)
@@ -1409,13 +1868,13 @@ access_group = app_commands.Group(name="access", description="No-prefix access m
 @access_group.command(name="noprefix", description="Grant or remove no-prefix access")
 async def access_noprefix(interaction: discord.Interaction, user: discord.User, duration: str = "permanent", remove: bool = False):
     if not is_owner_or_os(interaction):
-        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Owner permission required.")
     if remove:
         db["noprefix"].pop(str(user.id), None)
         save_data(db)
-        return await interaction.response.send_message(f"{TICK} Removed no-prefix from **{user.name}**.", ephemeral=True)
+        return await interaction.response.send_message(f"{TICK} Removed no-prefix from **{user.name}**.")
     msg = await grant_noprefix(interaction.user.id, user, duration)
-    await interaction.response.send_message(msg, ephemeral=True)
+    await interaction.response.send_message(msg)
 
 
 bot.tree.add_command(access_group)
@@ -1426,123 +1885,131 @@ mod_group = app_commands.Group(name="mod", description="Moderation commands")
 @mod_group.command(name="warn", description="Warn a member")
 async def mod_warn(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     gid, uid = str(interaction.guild.id), str(member.id)
     db["warns"].setdefault(gid, {}).setdefault(uid, []).append({"reason": reason, "by": interaction.user.name})
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Warned **{member.name}** ({len(db['warns'][gid][uid])} warns).", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Warned **{member.name}** ({len(db['warns'][gid][uid])} warns).")
 
 
 @mod_group.command(name="strike", description="Strike a member")
 async def mod_strike(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     gid, uid = str(interaction.guild.id), str(member.id)
     db["strikes"].setdefault(gid, {}).setdefault(uid, []).append({"reason": reason, "by": interaction.user.name})
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Struck **{member.name}** ({len(db['strikes'][gid][uid])} strikes).", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Struck **{member.name}** ({len(db['strikes'][gid][uid])} strikes).")
 
 
 @mod_group.command(name="ban", description="Ban a member")
 async def mod_ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     await member.ban(reason=f"{reason} (by {interaction.user.name})")
-    await interaction.response.send_message(f"{TICK} Banned **{member.name}**.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Banned **{member.name}**.")
 
 
 @mod_group.command(name="kick", description="Kick a member")
 async def mod_kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     await member.kick(reason=f"{reason} (by {interaction.user.name})")
-    await interaction.response.send_message(f"{TICK} Kicked **{member.name}**.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Kicked **{member.name}**.")
 
 
 @mod_group.command(name="timeout", description="Timeout a member")
 async def mod_timeout(interaction: discord.Interaction, member: discord.Member, duration: str, reason: str = "No reason provided"):
     exp, is_perm = parse_duration(duration)
     if is_perm or exp is None:
-        return await interaction.response.send_message(f"{CROSS} Invalid duration.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Invalid duration.")
     until = datetime.datetime.fromtimestamp(exp, tz=datetime.timezone.utc)
     await member.timeout(until, reason=f"{reason} (by {interaction.user.name})")
-    await interaction.response.send_message(f"{TICK} Timed out **{member.name}**.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Timed out **{member.name}**.")
 
 
 @mod_group.command(name="purge", description="Delete messages")
 async def mod_purge(interaction: discord.Interaction, amount: int):
     if not isinstance(interaction.channel, discord.TextChannel) or not 1 <= amount <= 1000:
-        return await interaction.response.send_message(f"{CROSS} Use 1-1000 in a text channel.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Use 1-1000 in a text channel.")
+    await interaction.response.defer()
     deleted = await interaction.channel.purge(limit=amount)
-    await interaction.followup.send(f"{TICK} Deleted {len(deleted)} messages.", ephemeral=True)
+    await interaction.followup.send(f"{TICK} Deleted {len(deleted)} messages.")
 
 
 bot.tree.add_command(mod_group)
 
-dm_group = app_commands.Group(name="dm", description="Direct message commands")
+dm_group = app_commands.Group(name="dm", description="Direct message commands (Bot Owner only)")
 
 
-@dm_group.command(name="user", description="Send a DM to one user")
+@dm_group.command(name="user", description="Send a DM to one user (Bot Owner only)")
 async def dm_user_slash(interaction: discord.Interaction, user: discord.User, message: str):
-    if not is_owner_or_os(interaction) and (not interaction.guild or not interaction.user.guild_permissions.administrator):
-        return await interaction.response.send_message(f"{CROSS} Administrator or Owner required.", ephemeral=True)
+    if not is_bot_owner(interaction.user.id):
+        return await interaction.response.send_message(f"{CROSS} Only the bot owner can use DM commands.")
     _, msg = await send_dm_user(user, message, interaction.user.name)
-    await interaction.response.send_message(msg, ephemeral=True)
+    await interaction.response.send_message(msg)
 
 
-@dm_group.command(name="all", description="Send a DM to non-bot server members")
+@dm_group.command(name="all", description="Send a DM to non-bot server members (Bot Owner only)")
 async def dm_all_slash(interaction: discord.Interaction, message: str):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
-    if not is_owner_or_os(interaction) and not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message(f"{CROSS} Administrator or Owner required.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
+    if not is_bot_owner(interaction.user.id):
+        return await interaction.response.send_message(f"{CROSS} Only the bot owner can use DM broadcast commands.")
+    await interaction.response.defer()
     sent, failed = await send_dm_all(interaction.guild, message, interaction.user.name)
-    await interaction.followup.send(f"{TICK} Sent: **{sent}**, Failed: **{failed}**.", ephemeral=True)
+    await interaction.followup.send(f"{TICK} Sent: **{sent}**, Failed: **{failed}**.")
 
 
 bot.tree.add_command(dm_group)
 
-roles_group = app_commands.Group(name="roles", description="Auto-roles, reaction roles, and responders")
+roles_group = app_commands.Group(name="roles", description="Give/toggle roles, auto-roles, reaction roles, and responders")
+
+
+@roles_group.command(name="give", description="Give or remove a role on a member")
+async def roles_give(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message(f"{CROSS} Server only.")
+    _, msg = await toggle_member_role(interaction.guild, interaction.user, member, role)
+    await interaction.response.send_message(msg)
 
 
 @roles_group.command(name="auto_bot", description="Set bot auto-role")
 async def roles_auto_bot(interaction: discord.Interaction, role: discord.Role):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     db["autorole_bot"][str(interaction.guild.id)] = role.id
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Bot auto-role set to **{role.name}**.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Bot auto-role set to **{role.name}**.")
 
 
 @roles_group.command(name="auto_user", description="Set member auto-role")
 async def roles_auto_user(interaction: discord.Interaction, role: discord.Role):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     db["autorole_user"][str(interaction.guild.id)] = role.id
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Member auto-role set to **{role.name}**.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Member auto-role set to **{role.name}**.")
 
 
 @roles_group.command(name="reaction_add", description="Bind emoji on a message to a role")
 async def roles_reaction_add(interaction: discord.Interaction, message_id: str, emoji: str, role: discord.Role):
     if not interaction.channel or not message_id.isdigit():
-        return await interaction.response.send_message(f"{CROSS} Invalid input.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Invalid input.")
     msg = await interaction.channel.fetch_message(int(message_id))
     await msg.add_reaction(emoji)
     db["reaction_roles"].setdefault(message_id, {})[emoji] = role.id
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Bound {emoji} to **{role.name}**.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Bound {emoji} to **{role.name}**.")
 
 
 @roles_group.command(name="responder_add", description="Add an auto-responder trigger")
 async def roles_responder_add(interaction: discord.Interaction, trigger: str, response: str):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     db["autoresponder"].setdefault(str(interaction.guild.id), {})[trigger] = response
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Auto-responder added for `{trigger}`.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Auto-responder added for `{trigger}`.")
 
 
 bot.tree.add_command(roles_group)
@@ -1553,27 +2020,27 @@ server_group = app_commands.Group(name="server", description="Counting, sticky, 
 @server_group.command(name="counting_set", description="Set counting channel")
 async def server_counting_set(interaction: discord.Interaction, channel: discord.TextChannel):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     await set_counting_channel(interaction.guild, channel)
-    await interaction.response.send_message(f"{TICK} Counting channel set to {channel.mention}.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Counting channel set to {channel.mention}.")
 
 
 @server_group.command(name="counting_status", description="Check counting status")
 async def server_counting_status(interaction: discord.Interaction):
     cfg = db.get("counting", {}).get(str(interaction.guild.id)) if interaction.guild else None
     if not cfg:
-        return await interaction.response.send_message(f"{CROSS} Not set.", ephemeral=True)
-    await interaction.response.send_message(f"{TICK} <#{cfg['channel_id']}> | Count: **{cfg['count']}**", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Not set.")
+    await interaction.response.send_message(f"{TICK} <#{cfg['channel_id']}> | Count: **{cfg['count']}**")
 
 
 @server_group.command(name="sticky_set", description="Set sticky message")
 async def server_sticky_set(interaction: discord.Interaction, text: str):
     if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(f"{CROSS} Text channel only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Text channel only.")
     sent = await interaction.channel.send(f"📌 {text[:1500]}")
     db["sticky"][str(interaction.channel.id)] = {"content": text[:1500], "last_msg_id": sent.id}
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Sticky set.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Sticky set.")
 
 
 @server_group.command(name="sticky_clear", description="Clear sticky message")
@@ -1581,13 +2048,13 @@ async def server_sticky_clear(interaction: discord.Interaction):
     if interaction.channel:
         db["sticky"].pop(str(interaction.channel.id), None)
         save_data(db)
-    await interaction.response.send_message(f"{TICK} Sticky cleared.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Sticky cleared.")
 
 
 @server_group.command(name="backup_create", description="Create server snapshot backup")
 async def server_backup_create(interaction: discord.Interaction):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     g = interaction.guild
     db["backups"][str(g.id)] = {
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1595,44 +2062,44 @@ async def server_backup_create(interaction: discord.Interaction):
         "channels": [c.name for c in g.channels][:100],
     }
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Backup saved.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Backup saved.")
 
 
 @server_group.command(name="backup_view", description="View server backup summary")
 async def server_backup_view(interaction: discord.Interaction):
     b = db.get("backups", {}).get(str(interaction.guild.id)) if interaction.guild else None
     if not b:
-        return await interaction.response.send_message(f"{CROSS} No backup.", ephemeral=True)
-    await interaction.response.send_message(f"{TICK} `{b['created_at']}` | Roles: {len(b['roles'])} | Channels: {len(b['channels'])}", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} No backup.")
+    await interaction.response.send_message(f"{TICK} `{b['created_at']}` | Roles: {len(b['roles'])} | Channels: {len(b['channels'])}")
 
 
 @server_group.command(name="lock", description="Lock current channel")
 async def server_lock(interaction: discord.Interaction):
     if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(f"{CROSS} Text channel only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Text channel only.")
     await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=False)
-    await interaction.response.send_message(f"{TICK} Channel locked.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Channel locked.")
 
 
 @server_group.command(name="unlock", description="Unlock current channel")
 async def server_unlock(interaction: discord.Interaction):
     if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(f"{CROSS} Text channel only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Text channel only.")
     await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=None)
-    await interaction.response.send_message(f"{TICK} Channel unlocked.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Channel unlocked.")
 
 
 @server_group.command(name="profile", description="Save or view server profile bio")
 async def server_profile(interaction: discord.Interaction, bio: Optional[str] = None):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
     gid = str(interaction.guild.id)
     if bio is not None:
         db["server_profiles"][gid] = {"name": interaction.guild.name, "bio": bio[:300]}
         save_data(db)
-        return await interaction.response.send_message(f"{TICK} Profile saved.", ephemeral=True)
+        return await interaction.response.send_message(f"{TICK} Profile saved.")
     prof = db.get("server_profiles", {}).get(gid)
-    await interaction.response.send_message(prof["bio"] if prof else f"{CROSS} Not set.", ephemeral=True)
+    await interaction.response.send_message(prof["bio"] if prof else f"{CROSS} Not set.")
 
 
 bot.tree.add_command(server_group)
@@ -1643,21 +2110,21 @@ emoji_group = app_commands.Group(name="emoji", description="Emoji management")
 @emoji_group.command(name="add", description="Add custom emoji from emoji, URL, or attachment")
 async def emoji_add_slash(interaction: discord.Interaction, source: str, name: Optional[str] = None, attachment: Optional[discord.Attachment] = None):
     if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Server only.")
+    await interaction.response.defer()
     _, msg = await add_custom_emoji_to_guild(interaction.guild, source, custom_name=name, attachment=attachment)
-    await interaction.followup.send(msg, ephemeral=True)
+    await interaction.followup.send(msg)
 
 
 @emoji_group.command(name="delete", description="Delete a custom emoji")
 async def emoji_delete_slash(interaction: discord.Interaction, emoji_id: str):
     if not interaction.guild or not emoji_id.isdigit():
-        return await interaction.response.send_message(f"{CROSS} Invalid emoji ID.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Invalid emoji ID.")
     emoji = discord.utils.get(interaction.guild.emojis, id=int(emoji_id))
     if not emoji:
-        return await interaction.response.send_message(f"{CROSS} Emoji not found in this server.", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} Emoji not found in this server.")
     await emoji.delete(reason=f"Deleted by {interaction.user.name}")
-    await interaction.response.send_message(f"{TICK} Deleted `{emoji.name}`.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Deleted `{emoji.name}`.")
 
 
 bot.tree.add_command(emoji_group)
