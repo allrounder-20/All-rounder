@@ -23,6 +23,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 TICK = "✦✔"
 CROSS = "✧✖"
+DEFAULT_OWNER_ID = 1499433080409161769
 
 TIME_UNITS = {
     "s": 1,
@@ -58,17 +59,30 @@ def format_expiry(expires_at: Optional[float]) -> str:
     return f"<t:{int(expires_at)}:R>"
 
 
+def _build_owner_list() -> list[int]:
+    owners = [DEFAULT_OWNER_ID]
+    env_ids = os.getenv("BOT_OWNER_IDS", "")
+    for raw in env_ids.split(","):
+        token = raw.strip()
+        if token.isdigit():
+            uid = int(token)
+            if uid not in owners:
+                owners.append(uid)
+    return owners
+
+
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
 intents.guilds = True
 intents.reactions = True
+intents.dm_messages = True
 
 DATA_FILE = os.getenv("DATA_FILE", "bot_data.json")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 DEFAULT_DATA = {
-    "owners": [int(x) for x in os.getenv("BOT_OWNER_IDS", "").split(",") if x.strip().isdigit()],
+    "owners": _build_owner_list(),
     "autorole_bot": {},
     "autorole_user": {},
     "antinuke": {},
@@ -96,16 +110,25 @@ def _merge_defaults(data):
     for key, value in DEFAULT_DATA.items():
         if isinstance(value, dict) and not isinstance(merged.get(key), dict):
             merged[key] = {}
-    if not isinstance(merged.get("owners"), list):
-        merged["owners"] = copy.deepcopy(DEFAULT_DATA["owners"])
-    merged["owners"] = [int(x) for x in merged["owners"] if str(x).isdigit()]
+    owners = [DEFAULT_OWNER_ID]
+    raw_owners = merged.get("owners", [])
+    if isinstance(raw_owners, list):
+        for item in raw_owners:
+            if str(item).isdigit():
+                uid = int(item)
+                if uid not in owners:
+                    owners.append(uid)
+    for uid in _build_owner_list():
+        if uid not in owners:
+            owners.append(uid)
+    merged["owners"] = owners
     return merged
 
 
 def _connect_database() -> bool:
     if not DATABASE_URL:
         if os.getenv("RAILWAY_ENVIRONMENT"):
-            raise RuntimeError("DATABASE_URL is missing. Add a PostgreSQL service and link DATABASE_URL.")
+            raise RuntimeError("DATABASE_URL is missing. Link a PostgreSQL service in Railway.")
         return False
     if psycopg is None:
         raise RuntimeError("DATABASE_URL is set but psycopg is missing. Install requirements.txt.")
@@ -167,6 +190,8 @@ db = load_data()
 
 
 def has_noprefix(user_id: int) -> bool:
+    if user_id in db.get("owners", []):
+        return True
     entry = db.get("noprefix", {}).get(str(user_id))
     if not entry:
         return False
@@ -205,36 +230,81 @@ def can_moderate_target(guild: discord.Guild, actor: discord.Member, member: dis
     return True, ""
 
 
-# Registered command names (lowercase canonical)
-KNOWN_COMMANDS = {
-    "help", "ping", "antinuke", "wl", "unwl", "extraowner", "autobotrole", "autorole",
-    "noprefix", "serverprofile", "counting", "warn", "warnremove", "strike", "strikeremove",
-    "nick", "purge", "slowmode", "dm", "dm_all", "emoji", "emoji_add", "emojidelete",
-    "autoresponder", "say", "snipe", "userinfo", "serverinfo", "sticky", "reactionrole", "backup",
+COMMAND_ALIASES = {
+    "h": "help",
+    "help": "help",
+    "ping": "ping",
+    "antinuke": "antinuke",
+    "wl": "wl",
+    "unwl": "unwl",
+    "extraowner": "extraowner",
+    "noprefix": "noprefix",
+    "autobotrole": "autobotrole",
+    "autorole": "autorole",
+    "reactionrole": "reactionrole",
+    "autoresponder": "autoresponder",
+    "warn": "warn",
+    "warnremove": "warnremove",
+    "strike": "strike",
+    "strikeremove": "strikeremove",
+    "nick": "nick",
+    "purge": "purge",
+    "slowmode": "slowmode",
+    "dm": "dm",
+    "dmall": "dm_all",
+    "dm_all": "dm_all",
+    "ban": "ban",
+    "kick": "kick",
+    "timeout": "timeout",
+    "lock": "lock",
+    "unlock": "unlock",
+    "counting": "counting",
+    "sticky": "sticky",
+    "backup": "backup",
+    "serverprofile": "serverprofile",
+    "emoji": "emoji",
+    "emojiadd": "emoji_add",
+    "emoji_add": "emoji_add",
+    "emojidelete": "emojidelete",
+    "say": "say",
+    "snipe": "snipe",
+    "userinfo": "userinfo",
+    "serverinfo": "serverinfo",
+    "roleinfo": "roleinfo",
 }
 
 
 async def dynamic_prefix(bot, message: discord.Message):
     if not message.content:
-        return commands.when_mentioned_or(":")(bot, message)
-    # Mention prefix always allowed
-    for mention in (f"<@{bot.user.id}>", f"<@!{bot.user.id}>") if bot.user else ():
-        if message.content.startswith(mention):
-            return [mention + " ", mention]
+        return []
+    raw = message.content.lstrip()
+    if not raw:
+        return []
+
+    if bot.user:
+        for mention in (f"<@{bot.user.id}>", f"<@!{bot.user.id}>"):
+            if raw.startswith(mention):
+                return [mention + " ", mention]
 
     # Strict lowercase for ':' prefix
-    if message.content.startswith(":"):
-        rest = message.content[1:].lstrip()
-        first_token = rest.split()[0] if rest.split() else ""
-        if first_token == first_token.lower() and first_token in KNOWN_COMMANDS:
+    if raw.startswith(":"):
+        after = raw[1:].lstrip()
+        first_token = after.split()[0] if after.split() else ""
+        if first_token == first_token.lower() and first_token in COMMAND_ALIASES:
             return [":"]
         return []
 
-    # No-prefix: case-insensitive only for users with granted noprefix
+    # Case-insensitive no-prefix (server + DM) for granted users & owners
     if message.author and not message.author.bot and has_noprefix(message.author.id):
-        first_token = message.content.lstrip().split()[0].lower() if message.content.lstrip().split() else ""
-        if first_token in KNOWN_COMMANDS or (first_token == "dm" and len(message.content.lstrip().split()) >= 2 and message.content.lstrip().split()[1].lower() == "all"):
-            return [""]
+        parts = raw.split()
+        if parts:
+            first_low = parts[0].lower()
+            if first_low == "dm" and len(parts) >= 2 and parts[1].lower() == "all":
+                return [""]
+            if first_low == "emoji" and len(parts) >= 2 and parts[1].lower() == "add":
+                return [""]
+            if first_low in COMMAND_ALIASES:
+                return [""]
 
     return []
 
@@ -263,6 +333,123 @@ bot = AllRounderBot()
 
 _sticky_cooldown: dict[int, float] = {}
 STICKY_COOLDOWN_SECONDS = 8.0
+
+HELP_CATEGORIES = {
+    "overview": (
+        "Command Center Overview",
+        "Select a category below or use the quick buttons to inspect every command.\n"
+        "• **Prefix (`:`) & Slash (`/`)**: Strict lowercase\n"
+        "• **No-Prefix (Granted / Owner)**: CAPITAL & small, Server & DM",
+        [
+            ("Security & Owner", "`antinuke`, `wl`, `unwl`, `extraowner`, `noprefix`"),
+            ("Moderation & DM", "`warn`, `warnremove`, `strike`, `strikeremove`, `nick`, `purge`, `slowmode`, `dm`, `dm_all`, `ban`, `kick`, `timeout`"),
+            ("Roles & Auto", "`autobotrole`, `autorole`, `reactionrole`, `autoresponder`"),
+            ("Server & Backup", "`serverprofile`, `backup`, `sticky`, `counting`, `lock`, `unlock`"),
+            ("Emoji & Utility", "`emoji_add`, `emojidelete`, `say`, `snipe`, `userinfo`, `serverinfo`, `roleinfo`, `ping`, `help`"),
+        ],
+    ),
+    "security": (
+        "Security & Owner",
+        "Protect the server, manage whitelists, extra owners, and no-prefix access.",
+        [
+            ("Anti-Nuke", "`:antinuke enable|disable` • `/security antinuke`"),
+            ("Whitelist", "`:wl @user` • `:unwl @user` • `/security wl` • `/security unwl`"),
+            ("Extra Owner", "`:extraowner set|view|remove [@user]` • `/security extraowner`"),
+            ("No-Prefix", "`:noprefix @user <7d|1m|1y|permanent>` • `:noprefix remove @user` • `/access noprefix`"),
+        ],
+    ),
+    "moderation": (
+        "Moderation & DM",
+        "Discipline members, clean channels, and send direct messages safely.",
+        [
+            ("Warnings & Strikes", "`:warn @user [reason]` • `:warnremove @user` • `:strike @user [reason]` • `:strikeremove @user`"),
+            ("Punishments", "`:ban @user [reason]` • `:kick @user [reason]` • `:timeout @user <duration> [reason]`"),
+            ("Chat & Nick", "`:nick @user <name>` • `:purge <1-1000>` • `:slowmode <seconds>`"),
+            ("Direct Messages", "`:dm @user <message>` • `:dm_all <message>` • `/dm user` • `/dm all`"),
+        ],
+    ),
+    "roles": (
+        "Roles & Automation",
+        "Automated role assignment, reaction roles, and keyword responders.",
+        [
+            ("Auto-Roles", "`:autobotrole @role` • `:autorole @role` • `/roles auto_bot` • `/roles auto_user`"),
+            ("Reaction Roles", "`:reactionrole add <msg_id> <emoji> @role` • `/roles reaction_add`"),
+            ("Auto-Responder", "`:autoresponder add|delete|list <trigger> [reply]` • `/roles responder_add`"),
+        ],
+    ),
+    "server": (
+        "Server, Backup & Counting",
+        "Channel locks, snapshots, sticky reminders, and counting channels.",
+        [
+            ("Counting", "`:counting set #channel` • `:counting status` • `/server counting_set` • `/server counting_status`"),
+            ("Sticky Messages", "`:sticky set <text>` • `:sticky clear` • `/server sticky_set` • `/server sticky_clear`"),
+            ("Backups", "`:backup create` • `:backup view` • `/server backup_create` • `/server backup_view`"),
+            ("Locks & Profile", "`:lock` • `:unlock` • `:serverprofile set|view [bio]` • `/server lock` • `/server unlock`"),
+        ],
+    ),
+    "emoji": (
+        "Emoji & Utility",
+        "Custom emoji creation, snipes, lookups, and latency checks.",
+        [
+            ("Emojis", "`:emoji_add <emoji|url|file> [name]` • `:emojidelete <emoji>` • `/emoji add` • `/emoji delete`"),
+            ("Info & Snipe", "`:snipe` • `:userinfo [@user]` • `:serverinfo` • `:roleinfo @role` • `:say <msg>`"),
+            ("System", "`:ping` • `:help` / `H` / `Help` • `/help` • `/ping`"),
+        ],
+    ),
+}
+
+
+def build_help_embed(category: str = "overview") -> discord.Embed:
+    title, desc, fields = HELP_CATEGORIES.get(category, HELP_CATEGORIES["overview"])
+    embed = discord.Embed(title=title, description=desc, color=discord.Color.blurple())
+    for name, value in fields:
+        embed.add_field(name=name, value=value, inline=False)
+    embed.set_footer(text="All-Rounder Unified GUI • Slash, Prefix (:), and No-Prefix")
+    return embed
+
+
+class HelpSelect(discord.ui.Select):
+    def __init__(self, owner_id: int):
+        self.owner_id = owner_id
+        options = [
+            discord.SelectOption(label="Overview", value="overview", description="All categories at a glance"),
+            discord.SelectOption(label="Security & Owner", value="security", description="Anti-Nuke, WL, Extra Owner, No-Prefix"),
+            discord.SelectOption(label="Moderation & DM", value="moderation", description="Warn, Strike, Ban, Kick, Timeout, DM"),
+            discord.SelectOption(label="Roles & Automation", value="roles", description="Auto-Role, Reaction Roles, Responder"),
+            discord.SelectOption(label="Server & Backup", value="server", description="Counting, Sticky, Backup, Lock"),
+            discord.SelectOption(label="Emoji & Utility", value="emoji", description="Emoji Add/Delete, Snipe, Info, Ping"),
+        ]
+        super().__init__(placeholder="Choose a command category...", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            return await interaction.response.send_message(f"{CROSS} Only the requester can use this menu.", ephemeral=True)
+        await interaction.response.edit_message(embed=build_help_embed(self.values[0]), view=self.view)
+
+
+class HelpGUIView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.add_item(HelpSelect(owner_id))
+
+    @discord.ui.button(label="Home", style=discord.ButtonStyle.secondary, row=1)
+    async def home_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            return await interaction.response.send_message(f"{CROSS} Only the requester can use this button.", ephemeral=True)
+        await interaction.response.edit_message(embed=build_help_embed("overview"), view=self)
+
+    @discord.ui.button(label="Security", style=discord.ButtonStyle.danger, row=1)
+    async def sec_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            return await interaction.response.send_message(f"{CROSS} Only the requester can use this button.", ephemeral=True)
+        await interaction.response.edit_message(embed=build_help_embed("security"), view=self)
+
+    @discord.ui.button(label="Mod & DM", style=discord.ButtonStyle.primary, row=1)
+    async def mod_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            return await interaction.response.send_message(f"{CROSS} Only the requester can use this button.", ephemeral=True)
+        await interaction.response.edit_message(embed=build_help_embed("moderation"), view=self)
 
 
 async def set_counting_channel(guild: discord.Guild, channel: discord.TextChannel) -> None:
@@ -346,14 +533,13 @@ async def send_dm_user(target: discord.User, content: str, sender_name: str) -> 
         await target.send(f"**DM from {sender_name}:**\n{content[:1900]}")
         return True, f"{TICK} DM sent to **{target.name}**."
     except (discord.Forbidden, discord.HTTPException):
-        return False, f"{CROSS} Could not DM **{target.name}** (DMs disabled or blocked)."
+        return False, f"{CROSS} Could not DM **{target.name}** (DMs closed or blocked)."
 
 
 async def send_dm_all(guild: discord.Guild, content: str, sender_name: str) -> tuple[int, int]:
     sent = 0
     failed = 0
-    members = [m for m in guild.members if not m.bot]
-    for member in members:
+    for member in [m for m in guild.members if not m.bot]:
         ok, _ = await send_dm_user(member, content, sender_name)
         if ok:
             sent += 1
@@ -621,84 +807,80 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot or not message.guild:
+    if message.author.bot:
         return
-    gid = str(message.guild.id)
 
-    # 1. Counting channel enforcement
-    cnt_cfg = db.get("counting", {}).get(gid)
-    if cnt_cfg and cnt_cfg.get("channel_id") == message.channel.id:
-        raw = message.content.strip()
-        if raw.isdigit():
-            num = int(raw)
-            expected = int(cnt_cfg.get("count", 0)) + 1
-            if num == expected and message.author.id != cnt_cfg.get("last_user_id"):
-                cnt_cfg["count"] = expected
-                cnt_cfg["last_user_id"] = message.author.id
-                save_data(db)
+    if message.guild:
+        gid = str(message.guild.id)
+
+        # 1. Counting channel enforcement
+        cnt_cfg = db.get("counting", {}).get(gid)
+        if cnt_cfg and cnt_cfg.get("channel_id") == message.channel.id:
+            raw = message.content.strip()
+            if raw.isdigit():
+                num = int(raw)
+                expected = int(cnt_cfg.get("count", 0)) + 1
+                if num == expected and message.author.id != cnt_cfg.get("last_user_id"):
+                    cnt_cfg["count"] = expected
+                    cnt_cfg["last_user_id"] = message.author.id
+                    save_data(db)
+                    try:
+                        await message.add_reaction(TICK)
+                    except discord.HTTPException:
+                        await message.add_reaction("✅")
+                else:
+                    try:
+                        await message.add_reaction(CROSS)
+                    except discord.HTTPException:
+                        pass
+                    cnt_cfg["count"] = 0
+                    cnt_cfg["last_user_id"] = None
+                    save_data(db)
+                    await message.channel.send(f"{CROSS} Wrong count by **{message.author.name}**. Reset to **0**.")
+                return
+
+        # 2. Auto-responder & auto-react
+        content_lower = message.content.lower()
+        for trigger, response in db.get("autoresponder", {}).get(gid, {}).items():
+            if trigger.lower() in content_lower:
+                await message.channel.send(response, allowed_mentions=discord.AllowedMentions.none())
+                break
+        for trigger, emoji in db.get("autoreact", {}).get(gid, {}).items():
+            if trigger.lower() in content_lower:
                 try:
-                    await message.add_reaction(TICK)
-                except discord.HTTPException:
-                    await message.add_reaction("✅")
-            else:
-                try:
-                    await message.add_reaction(CROSS)
+                    await message.add_reaction(emoji)
                 except discord.HTTPException:
                     pass
-                cnt_cfg["count"] = 0
-                cnt_cfg["last_user_id"] = None
-                save_data(db)
-                await message.channel.send(f"{CROSS} Wrong count by **{message.author.name}**. Reset to **0**.")
-            return
 
-    # 2. Auto-responder & auto-react
-    content_lower = message.content.lower()
-    for trigger, response in db.get("autoresponder", {}).get(gid, {}).items():
-        if trigger.lower() in content_lower:
-            await message.channel.send(response, allowed_mentions=discord.AllowedMentions.none())
-            break
-    for trigger, emoji in db.get("autoreact", {}).get(gid, {}).items():
-        if trigger.lower() in content_lower:
-            try:
-                await message.add_reaction(emoji)
-            except discord.HTTPException:
-                pass
-
-    # 3. Sticky message refresh with rate-limit cooldown
-    sticky_cfg = db.get("sticky", {}).get(str(message.channel.id))
-    if sticky_cfg and isinstance(message.channel, discord.TextChannel):
-        now = time.monotonic()
-        if now - _sticky_cooldown.get(message.channel.id, 0.0) >= STICKY_COOLDOWN_SECONDS:
-            _sticky_cooldown[message.channel.id] = now
-            old_id = sticky_cfg.get("last_msg_id")
-            if old_id:
+        # 3. Sticky message refresh with rate-limit cooldown
+        sticky_cfg = db.get("sticky", {}).get(str(message.channel.id))
+        if sticky_cfg and isinstance(message.channel, discord.TextChannel):
+            now = time.monotonic()
+            if now - _sticky_cooldown.get(message.channel.id, 0.0) >= STICKY_COOLDOWN_SECONDS:
+                _sticky_cooldown[message.channel.id] = now
+                old_id = sticky_cfg.get("last_msg_id")
+                if old_id:
+                    try:
+                        old_msg = await message.channel.fetch_message(old_id)
+                        await old_msg.delete()
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        pass
                 try:
-                    old_msg = await message.channel.fetch_message(old_id)
-                    await old_msg.delete()
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    sent = await message.channel.send(f"📌 {sticky_cfg['content']}")
+                    sticky_cfg["last_msg_id"] = sent.id
+                    save_data(db)
+                except (discord.Forbidden, discord.HTTPException):
                     pass
-            try:
-                sent = await message.channel.send(f"📌 {sticky_cfg['content']}")
-                sticky_cfg["last_msg_id"] = sent.id
-                save_data(db)
-            except (discord.Forbidden, discord.HTTPException):
-                pass
 
-    # 4. Dispatch prefix / no-prefix commands
+    # 4. Dispatch prefix / no-prefix commands (Server + DM)
     await bot.process_commands(message)
 
 
 # ---------------- Prefix & No-Prefix Commands ----------------
 
-@bot.command(name="help")
+@bot.command(name="help", aliases=["h"])
 async def help_cmd(ctx: commands.Context):
-    embed = discord.Embed(title="Command Center", color=discord.Color.blurple())
-    embed.add_field(name="Security", value="`:antinuke enable|disable` `:wl @user` `:unwl @user` `:extraowner set|view|remove`", inline=False)
-    embed.add_field(name="Access & Roles", value="`:autobotrole @role` `:autorole @role` `:noprefix @user <duration>`", inline=False)
-    embed.add_field(name="Moderation & DM", value="`:warn @user` `:strike @user` `:nick @user <name>` `:purge <1-1000>` `:dm @user <msg>` `:dm_all <msg>`", inline=False)
-    embed.add_field(name="Emoji & Chat", value="`:emoji_add <source>` `:emojidelete <emoji>` `:autoresponder` `:say <msg>` `:snipe` `:ping`", inline=False)
-    embed.add_field(name="Slash Groups", value="`/counting` `/serverprofile` `/sticky` `/reactionrole` `/backup` `/dm` `/dm_all` `/emoji_add`", inline=False)
-    await ctx.send(embed=embed)
+    await ctx.send(embed=build_help_embed("overview"), view=HelpGUIView(ctx.author.id))
 
 
 @bot.command(name="ping")
@@ -873,6 +1055,46 @@ async def strikeremove_cmd(ctx: commands.Context, member: discord.Member):
     await ctx.send(f"{TICK} Remaining strikes for **{member.name}**: {len(strikes)}.")
 
 
+@bot.command(name="ban")
+@commands.guild_only()
+async def ban_cmd(ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"):
+    if not is_owner_or_os(ctx) and not ctx.author.guild_permissions.ban_members:
+        return await ctx.send(f"{CROSS} Ban Members permission required.")
+    ok, err = can_moderate_target(ctx.guild, ctx.author, member)
+    if not ok:
+        return await ctx.send(f"{CROSS} {err}")
+    await member.ban(reason=f"{reason} (by {ctx.author.name})")
+    await ctx.send(f"{TICK} Banned **{member.name}**.")
+
+
+@bot.command(name="kick")
+@commands.guild_only()
+async def kick_cmd(ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"):
+    if not is_owner_or_os(ctx) and not ctx.author.guild_permissions.kick_members:
+        return await ctx.send(f"{CROSS} Kick Members permission required.")
+    ok, err = can_moderate_target(ctx.guild, ctx.author, member)
+    if not ok:
+        return await ctx.send(f"{CROSS} {err}")
+    await member.kick(reason=f"{reason} (by {ctx.author.name})")
+    await ctx.send(f"{TICK} Kicked **{member.name}**.")
+
+
+@bot.command(name="timeout")
+@commands.guild_only()
+async def timeout_cmd(ctx: commands.Context, member: discord.Member, duration: str, *, reason: str = "No reason provided"):
+    if not is_owner_or_os(ctx) and not ctx.author.guild_permissions.moderate_members:
+        return await ctx.send(f"{CROSS} Moderate Members permission required.")
+    ok, err = can_moderate_target(ctx.guild, ctx.author, member)
+    if not ok:
+        return await ctx.send(f"{CROSS} {err}")
+    exp, is_perm = parse_duration(duration)
+    if is_perm or exp is None:
+        return await ctx.send(f"{CROSS} Use a valid duration like `10m`, `1h`, `1d`.")
+    until = datetime.datetime.fromtimestamp(exp, tz=datetime.timezone.utc)
+    await member.timeout(until, reason=f"{reason} (by {ctx.author.name})")
+    await ctx.send(f"{TICK} Timed out **{member.name}** until {format_expiry(exp)}.")
+
+
 @bot.command(name="nick")
 @commands.guild_only()
 async def nick_cmd(ctx: commands.Context, member: discord.Member, *, nickname: str):
@@ -883,15 +1105,15 @@ async def nick_cmd(ctx: commands.Context, member: discord.Member, *, nickname: s
 
 
 @bot.command(name="dm")
-@commands.guild_only()
-async def dm_cmd(ctx: commands.Context, member: discord.Member, *, message: str):
-    if not is_owner_or_os(ctx) and not ctx.author.guild_permissions.administrator:
-        return await ctx.send(f"{CROSS} Administrator permission required.")
-    ok, msg = await send_dm_user(member, message, ctx.author.name)
+async def dm_cmd(ctx: commands.Context, user: discord.User, *, message: str):
+    if not is_owner_or_os(ctx):
+        if not ctx.guild or not ctx.author.guild_permissions.administrator:
+            return await ctx.send(f"{CROSS} Administrator or Owner permission required.")
+    ok, msg = await send_dm_user(user, message, ctx.author.name)
     await ctx.send(msg)
 
 
-@bot.command(name="dm_all")
+@bot.command(name="dm_all", aliases=["dmall"])
 @commands.guild_only()
 async def dm_all_cmd(ctx: commands.Context, *, message: str):
     if not is_owner_or_os(ctx) and not ctx.author.guild_permissions.administrator:
@@ -922,7 +1144,7 @@ async def autoresponder_cmd(ctx: commands.Context, action: str, trigger: Optiona
         await ctx.send(f"{TICK} Triggers: {', '.join(keys) if keys else 'None'}")
 
 
-@bot.command(name="emoji_add")
+@bot.command(name="emoji_add", aliases=["emojiadd"])
 @commands.guild_only()
 async def emoji_add_cmd(ctx: commands.Context, source: str = "", *, name: Optional[str] = None):
     att = ctx.message.attachments[0] if ctx.message.attachments else None
@@ -960,6 +1182,24 @@ async def purge_cmd(ctx: commands.Context, amount: int):
         return await ctx.send(f"{CROSS} Choose a value between 1 and 1000.")
     deleted = await ctx.channel.purge(limit=amount + 1)
     await ctx.send(f"{TICK} Deleted {max(0, len(deleted) - 1)} messages.", delete_after=3)
+
+
+@bot.command(name="lock")
+@commands.guild_only()
+async def lock_cmd(ctx: commands.Context):
+    if not ctx.author.guild_permissions.manage_channels and not is_owner_or_os(ctx):
+        return await ctx.send(f"{CROSS} Manage Channels permission required.")
+    await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=False)
+    await ctx.send(f"{TICK} Channel locked.")
+
+
+@bot.command(name="unlock")
+@commands.guild_only()
+async def unlock_cmd(ctx: commands.Context):
+    if not ctx.author.guild_permissions.manage_channels and not is_owner_or_os(ctx):
+        return await ctx.send(f"{CROSS} Manage Channels permission required.")
+    await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=None)
+    await ctx.send(f"{TICK} Channel unlocked.")
 
 
 @bot.command(name="say")
@@ -1027,6 +1267,15 @@ async def serverinfo_cmd(ctx: commands.Context):
     await ctx.send(embed=embed)
 
 
+@bot.command(name="roleinfo")
+@commands.guild_only()
+async def roleinfo_cmd(ctx: commands.Context, role: discord.Role):
+    embed = discord.Embed(title=role.name, color=role.color if role.color.value else discord.Color.blurple())
+    embed.add_field(name="Members", value=str(len(role.members)), inline=True)
+    embed.add_field(name="Mentionable", value=str(role.mentionable), inline=True)
+    await ctx.send(embed=embed)
+
+
 @bot.command(name="sticky")
 @commands.guild_only()
 async def sticky_cmd(ctx: commands.Context, action: str, *, text: str = ""):
@@ -1076,57 +1325,208 @@ async def backup_cmd(ctx: commands.Context, action: str = "view"):
     await ctx.send(f"{TICK} Saved at `{b['created_at']}` | Roles: {len(b['roles'])} | Channels: {len(b['channels'])}")
 
 
-# ---------------- Slash Commands ----------------
+# ---------------- Slash Command Groups (Under Discord 100 Limit) ----------------
 
-counting_group = app_commands.Group(name="counting", description="Manage the counting channel")
+@bot.tree.command(name="help", description="Open the interactive Command Center GUI")
+async def help_slash(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        embed=build_help_embed("overview"),
+        view=HelpGUIView(interaction.user.id),
+        ephemeral=True,
+    )
 
 
-@counting_group.command(name="set", description="Set the channel for counting")
-async def counting_set_slash(interaction: discord.Interaction, channel: discord.TextChannel):
+@bot.tree.command(name="ping", description="Check bot latency")
+async def ping_slash(interaction: discord.Interaction):
+    await interaction.response.send_message(f"{TICK} Latency: `{round(bot.latency * 1000)}ms`", ephemeral=True)
+
+
+sec_group = app_commands.Group(name="security", description="Anti-Nuke, whitelist, and extra owner")
+
+
+@sec_group.command(name="antinuke", description="Enable or disable Anti-Nuke")
+async def sec_antinuke(interaction: discord.Interaction, option: str):
+    if not interaction.guild or not is_owner_or_os(interaction):
+        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
+    gid = str(interaction.guild.id)
+    opt = option.lower()
+    if opt == "enable":
+        log_ch = discord.utils.get(interaction.guild.text_channels, name="antinuke-logs")
+        if not log_ch:
+            overwrites = {interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False)}
+            log_ch = await interaction.guild.create_text_channel("antinuke-logs", overwrites=overwrites)
+        db["antinuke"][gid] = {"enabled": True, "log_channel": log_ch.id}
+        save_data(db)
+        await interaction.response.send_message(f"{TICK} Anti-Nuke enabled. Logs: {log_ch.mention}", ephemeral=True)
+    else:
+        db["antinuke"][gid] = {"enabled": False, "log_channel": None}
+        save_data(db)
+        await interaction.response.send_message(f"{TICK} Anti-Nuke disabled.", ephemeral=True)
+
+
+@sec_group.command(name="wl", description="Open whitelist editor for a member")
+async def sec_wl(interaction: discord.Interaction, member: discord.Member):
+    if not interaction.guild or not is_owner_or_os(interaction):
+        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
+    view = WhitelistSelectView(member, interaction.guild.id)
+    await interaction.response.send_message(embed=view.create_embed(interaction.user), view=view, ephemeral=True)
+
+
+@sec_group.command(name="unwl", description="Remove a member from whitelist")
+async def sec_unwl(interaction: discord.Interaction, member: discord.Member):
+    if not interaction.guild or not is_owner_or_os(interaction):
+        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
+    db.get("wl", {}).get(str(interaction.guild.id), {}).pop(str(member.id), None)
+    save_data(db)
+    await interaction.response.send_message(f"{TICK} Removed **{member.name}** from whitelist.", ephemeral=True)
+
+
+@sec_group.command(name="extraowner", description="Set, view, or remove extra owner")
+async def sec_extraowner(interaction: discord.Interaction, action: str, member: Optional[discord.Member] = None):
     if not interaction.guild:
         return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
-    await set_counting_channel(interaction.guild, channel)
-    await interaction.response.send_message(f"{TICK} Counting channel set to {channel.mention}.")
-
-
-@counting_group.command(name="status", description="Check current counting status")
-async def counting_status_slash(interaction: discord.Interaction):
-    cfg = db.get("counting", {}).get(str(interaction.guild.id)) if interaction.guild else None
-    if not cfg:
-        return await interaction.response.send_message(f"{CROSS} Counting channel is not set.", ephemeral=True)
-    await interaction.response.send_message(f"{TICK} Channel: <#{cfg['channel_id']}> | Count: **{cfg['count']}**")
-
-
-bot.tree.add_command(counting_group)
-
-sticky_group = app_commands.Group(name="sticky", description="Manage sticky messages")
-
-
-@sticky_group.command(name="set", description="Set a sticky message in this channel")
-async def sticky_set_slash(interaction: discord.Interaction, text: str):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(f"{CROSS} Text channel only.", ephemeral=True)
-    sent = await interaction.channel.send(f"📌 {text[:1500]}")
-    db["sticky"][str(interaction.channel.id)] = {"content": text[:1500], "last_msg_id": sent.id}
-    save_data(db)
-    await interaction.response.send_message(f"{TICK} Sticky message set.", ephemeral=True)
-
-
-@sticky_group.command(name="clear", description="Clear sticky message")
-async def sticky_clear_slash(interaction: discord.Interaction):
-    if interaction.channel:
-        db["sticky"].pop(str(interaction.channel.id), None)
+    if interaction.user.id != interaction.guild.owner_id and interaction.user.id not in db.get("owners", []):
+        return await interaction.response.send_message(f"{CROSS} Server owner or bot owner required.", ephemeral=True)
+    gid = str(interaction.guild.id)
+    act = action.lower()
+    if act == "set" and member:
+        db["extraowner"][gid] = member.id
         save_data(db)
-    await interaction.response.send_message(f"{TICK} Sticky message cleared.", ephemeral=True)
+        return await interaction.response.send_message(f"{TICK} Extra owner set to **{member.name}**.", ephemeral=True)
+    if act == "remove":
+        db.get("extraowner", {}).pop(gid, None)
+        save_data(db)
+        return await interaction.response.send_message(f"{TICK} Extra owner removed.", ephemeral=True)
+    eo_id = db.get("extraowner", {}).get(gid)
+    await interaction.response.send_message(f"{TICK} Extra owner ID: `{eo_id}`" if eo_id else f"{CROSS} Not set.", ephemeral=True)
 
 
-bot.tree.add_command(sticky_group)
+bot.tree.add_command(sec_group)
 
-rr_group = app_commands.Group(name="reactionrole", description="Bind emoji reactions to roles")
+access_group = app_commands.Group(name="access", description="No-prefix access management")
 
 
-@rr_group.command(name="add", description="Bind a message ID and emoji to a role")
-async def rr_add_slash(interaction: discord.Interaction, message_id: str, emoji: str, role: discord.Role):
+@access_group.command(name="noprefix", description="Grant or remove no-prefix access")
+async def access_noprefix(interaction: discord.Interaction, user: discord.User, duration: str = "permanent", remove: bool = False):
+    if not is_owner_or_os(interaction):
+        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
+    if remove:
+        db["noprefix"].pop(str(user.id), None)
+        save_data(db)
+        return await interaction.response.send_message(f"{TICK} Removed no-prefix from **{user.name}**.", ephemeral=True)
+    msg = await grant_noprefix(interaction.user.id, user, duration)
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+bot.tree.add_command(access_group)
+
+mod_group = app_commands.Group(name="mod", description="Moderation commands")
+
+
+@mod_group.command(name="warn", description="Warn a member")
+async def mod_warn(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    gid, uid = str(interaction.guild.id), str(member.id)
+    db["warns"].setdefault(gid, {}).setdefault(uid, []).append({"reason": reason, "by": interaction.user.name})
+    save_data(db)
+    await interaction.response.send_message(f"{TICK} Warned **{member.name}** ({len(db['warns'][gid][uid])} warns).", ephemeral=True)
+
+
+@mod_group.command(name="strike", description="Strike a member")
+async def mod_strike(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    gid, uid = str(interaction.guild.id), str(member.id)
+    db["strikes"].setdefault(gid, {}).setdefault(uid, []).append({"reason": reason, "by": interaction.user.name})
+    save_data(db)
+    await interaction.response.send_message(f"{TICK} Struck **{member.name}** ({len(db['strikes'][gid][uid])} strikes).", ephemeral=True)
+
+
+@mod_group.command(name="ban", description="Ban a member")
+async def mod_ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    await member.ban(reason=f"{reason} (by {interaction.user.name})")
+    await interaction.response.send_message(f"{TICK} Banned **{member.name}**.", ephemeral=True)
+
+
+@mod_group.command(name="kick", description="Kick a member")
+async def mod_kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    await member.kick(reason=f"{reason} (by {interaction.user.name})")
+    await interaction.response.send_message(f"{TICK} Kicked **{member.name}**.", ephemeral=True)
+
+
+@mod_group.command(name="timeout", description="Timeout a member")
+async def mod_timeout(interaction: discord.Interaction, member: discord.Member, duration: str, reason: str = "No reason provided"):
+    exp, is_perm = parse_duration(duration)
+    if is_perm or exp is None:
+        return await interaction.response.send_message(f"{CROSS} Invalid duration.", ephemeral=True)
+    until = datetime.datetime.fromtimestamp(exp, tz=datetime.timezone.utc)
+    await member.timeout(until, reason=f"{reason} (by {interaction.user.name})")
+    await interaction.response.send_message(f"{TICK} Timed out **{member.name}**.", ephemeral=True)
+
+
+@mod_group.command(name="purge", description="Delete messages")
+async def mod_purge(interaction: discord.Interaction, amount: int):
+    if not isinstance(interaction.channel, discord.TextChannel) or not 1 <= amount <= 1000:
+        return await interaction.response.send_message(f"{CROSS} Use 1-1000 in a text channel.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    deleted = await interaction.channel.purge(limit=amount)
+    await interaction.followup.send(f"{TICK} Deleted {len(deleted)} messages.", ephemeral=True)
+
+
+bot.tree.add_command(mod_group)
+
+dm_group = app_commands.Group(name="dm", description="Direct message commands")
+
+
+@dm_group.command(name="user", description="Send a DM to one user")
+async def dm_user_slash(interaction: discord.Interaction, user: discord.User, message: str):
+    if not is_owner_or_os(interaction) and (not interaction.guild or not interaction.user.guild_permissions.administrator):
+        return await interaction.response.send_message(f"{CROSS} Administrator or Owner required.", ephemeral=True)
+    _, msg = await send_dm_user(user, message, interaction.user.name)
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@dm_group.command(name="all", description="Send a DM to non-bot server members")
+async def dm_all_slash(interaction: discord.Interaction, message: str):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    if not is_owner_or_os(interaction) and not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message(f"{CROSS} Administrator or Owner required.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    sent, failed = await send_dm_all(interaction.guild, message, interaction.user.name)
+    await interaction.followup.send(f"{TICK} Sent: **{sent}**, Failed: **{failed}**.", ephemeral=True)
+
+
+bot.tree.add_command(dm_group)
+
+roles_group = app_commands.Group(name="roles", description="Auto-roles, reaction roles, and responders")
+
+
+@roles_group.command(name="auto_bot", description="Set bot auto-role")
+async def roles_auto_bot(interaction: discord.Interaction, role: discord.Role):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    db["autorole_bot"][str(interaction.guild.id)] = role.id
+    save_data(db)
+    await interaction.response.send_message(f"{TICK} Bot auto-role set to **{role.name}**.", ephemeral=True)
+
+
+@roles_group.command(name="auto_user", description="Set member auto-role")
+async def roles_auto_user(interaction: discord.Interaction, role: discord.Role):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    db["autorole_user"][str(interaction.guild.id)] = role.id
+    save_data(db)
+    await interaction.response.send_message(f"{TICK} Member auto-role set to **{role.name}**.", ephemeral=True)
+
+
+@roles_group.command(name="reaction_add", description="Bind emoji on a message to a role")
+async def roles_reaction_add(interaction: discord.Interaction, message_id: str, emoji: str, role: discord.Role):
     if not interaction.channel or not message_id.isdigit():
         return await interaction.response.send_message(f"{CROSS} Invalid input.", ephemeral=True)
     msg = await interaction.channel.fetch_message(int(message_id))
@@ -1136,13 +1536,56 @@ async def rr_add_slash(interaction: discord.Interaction, message_id: str, emoji:
     await interaction.response.send_message(f"{TICK} Bound {emoji} to **{role.name}**.", ephemeral=True)
 
 
-bot.tree.add_command(rr_group)
+@roles_group.command(name="responder_add", description="Add an auto-responder trigger")
+async def roles_responder_add(interaction: discord.Interaction, trigger: str, response: str):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    db["autoresponder"].setdefault(str(interaction.guild.id), {})[trigger] = response
+    save_data(db)
+    await interaction.response.send_message(f"{TICK} Auto-responder added for `{trigger}`.", ephemeral=True)
 
-backup_group = app_commands.Group(name="backup", description="Server snapshot backups")
+
+bot.tree.add_command(roles_group)
+
+server_group = app_commands.Group(name="server", description="Counting, sticky, backups, locks, and profile")
 
 
-@backup_group.command(name="create", description="Save server roles and channels snapshot")
-async def backup_create_slash(interaction: discord.Interaction):
+@server_group.command(name="counting_set", description="Set counting channel")
+async def server_counting_set(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
+    await set_counting_channel(interaction.guild, channel)
+    await interaction.response.send_message(f"{TICK} Counting channel set to {channel.mention}.", ephemeral=True)
+
+
+@server_group.command(name="counting_status", description="Check counting status")
+async def server_counting_status(interaction: discord.Interaction):
+    cfg = db.get("counting", {}).get(str(interaction.guild.id)) if interaction.guild else None
+    if not cfg:
+        return await interaction.response.send_message(f"{CROSS} Not set.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} <#{cfg['channel_id']}> | Count: **{cfg['count']}**", ephemeral=True)
+
+
+@server_group.command(name="sticky_set", description="Set sticky message")
+async def server_sticky_set(interaction: discord.Interaction, text: str):
+    if not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message(f"{CROSS} Text channel only.", ephemeral=True)
+    sent = await interaction.channel.send(f"📌 {text[:1500]}")
+    db["sticky"][str(interaction.channel.id)] = {"content": text[:1500], "last_msg_id": sent.id}
+    save_data(db)
+    await interaction.response.send_message(f"{TICK} Sticky set.", ephemeral=True)
+
+
+@server_group.command(name="sticky_clear", description="Clear sticky message")
+async def server_sticky_clear(interaction: discord.Interaction):
+    if interaction.channel:
+        db["sticky"].pop(str(interaction.channel.id), None)
+        save_data(db)
+    await interaction.response.send_message(f"{TICK} Sticky cleared.", ephemeral=True)
+
+
+@server_group.command(name="backup_create", description="Create server snapshot backup")
+async def server_backup_create(interaction: discord.Interaction):
     if not interaction.guild:
         return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
     g = interaction.guild
@@ -1152,55 +1595,52 @@ async def backup_create_slash(interaction: discord.Interaction):
         "channels": [c.name for c in g.channels][:100],
     }
     save_data(db)
-    await interaction.response.send_message(f"{TICK} Backup saved ({len(g.roles) - 1} roles, {len(g.channels)} channels).", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} Backup saved.", ephemeral=True)
 
 
-@backup_group.command(name="view", description="View saved backup")
-async def backup_view_slash(interaction: discord.Interaction):
+@server_group.command(name="backup_view", description="View server backup summary")
+async def server_backup_view(interaction: discord.Interaction):
     b = db.get("backups", {}).get(str(interaction.guild.id)) if interaction.guild else None
     if not b:
-        return await interaction.response.send_message(f"{CROSS} No backup saved.", ephemeral=True)
-    await interaction.response.send_message(f"{TICK} Saved at `{b['created_at']}` | Roles: {len(b['roles'])} | Channels: {len(b['channels'])}", ephemeral=True)
+        return await interaction.response.send_message(f"{CROSS} No backup.", ephemeral=True)
+    await interaction.response.send_message(f"{TICK} `{b['created_at']}` | Roles: {len(b['roles'])} | Channels: {len(b['channels'])}", ephemeral=True)
 
 
-bot.tree.add_command(backup_group)
+@server_group.command(name="lock", description="Lock current channel")
+async def server_lock(interaction: discord.Interaction):
+    if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message(f"{CROSS} Text channel only.", ephemeral=True)
+    await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=False)
+    await interaction.response.send_message(f"{TICK} Channel locked.", ephemeral=True)
 
 
-@bot.tree.command(name="help", description="Show available commands")
-async def help_slash(interaction: discord.Interaction):
-    embed = discord.Embed(title="Command Center", color=discord.Color.blurple())
-    embed.add_field(name="Security", value="`/antinuke` `/wl` `/unwl` `/extraowner`", inline=False)
-    embed.add_field(name="Access & Roles", value="`/autobotrole` `/autorole` `/noprefix`", inline=False)
-    embed.add_field(name="Moderation & DM", value="`/warn` `/strike` `/nick` `/purge` `/dm` `/dm_all`", inline=False)
-    embed.add_field(name="Emoji & Tools", value="`/emoji_add` `/counting` `/serverprofile` `/sticky` `/reactionrole` `/backup`", inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+@server_group.command(name="unlock", description="Unlock current channel")
+async def server_unlock(interaction: discord.Interaction):
+    if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message(f"{CROSS} Text channel only.", ephemeral=True)
+    await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=None)
+    await interaction.response.send_message(f"{TICK} Channel unlocked.", ephemeral=True)
 
 
-@bot.tree.command(name="ping", description="Check bot latency")
-async def ping_slash(interaction: discord.Interaction):
-    await interaction.response.send_message(f"{TICK} Latency: `{round(bot.latency * 1000)}ms`", ephemeral=True)
-
-
-@bot.tree.command(name="dm", description="Send a direct message to a user")
-async def dm_slash(interaction: discord.Interaction, user: discord.User, message: str):
-    if not is_owner_or_os(interaction) and not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message(f"{CROSS} Administrator permission required.", ephemeral=True)
-    _, msg = await send_dm_user(user, message, interaction.user.name)
-    await interaction.response.send_message(msg, ephemeral=True)
-
-
-@bot.tree.command(name="dm_all", description="Send a direct message to non-bot server members")
-async def dm_all_slash(interaction: discord.Interaction, message: str):
+@server_group.command(name="profile", description="Save or view server profile bio")
+async def server_profile(interaction: discord.Interaction, bio: Optional[str] = None):
     if not interaction.guild:
         return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
-    if not is_owner_or_os(interaction) and not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message(f"{CROSS} Administrator permission required.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
-    sent, failed = await send_dm_all(interaction.guild, message, interaction.user.name)
-    await interaction.followup.send(f"{TICK} DM broadcast complete. Sent: **{sent}**, Failed: **{failed}**.", ephemeral=True)
+    gid = str(interaction.guild.id)
+    if bio is not None:
+        db["server_profiles"][gid] = {"name": interaction.guild.name, "bio": bio[:300]}
+        save_data(db)
+        return await interaction.response.send_message(f"{TICK} Profile saved.", ephemeral=True)
+    prof = db.get("server_profiles", {}).get(gid)
+    await interaction.response.send_message(prof["bio"] if prof else f"{CROSS} Not set.", ephemeral=True)
 
 
-@bot.tree.command(name="emoji_add", description="Add a custom emoji from emoji, URL, or attachment")
+bot.tree.add_command(server_group)
+
+emoji_group = app_commands.Group(name="emoji", description="Emoji management")
+
+
+@emoji_group.command(name="add", description="Add custom emoji from emoji, URL, or attachment")
 async def emoji_add_slash(interaction: discord.Interaction, source: str, name: Optional[str] = None, attachment: Optional[discord.Attachment] = None):
     if not interaction.guild:
         return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
@@ -1209,25 +1649,18 @@ async def emoji_add_slash(interaction: discord.Interaction, source: str, name: O
     await interaction.followup.send(msg, ephemeral=True)
 
 
-@bot.tree.command(name="noprefix", description="Grant no-prefix access")
-async def noprefix_slash(interaction: discord.Interaction, user: discord.User, duration: str):
-    if not is_owner_or_os(interaction):
-        return await interaction.response.send_message(f"{CROSS} Owner permission required.", ephemeral=True)
-    msg = await grant_noprefix(interaction.user.id, user, duration)
-    await interaction.response.send_message(msg, ephemeral=True)
+@emoji_group.command(name="delete", description="Delete a custom emoji")
+async def emoji_delete_slash(interaction: discord.Interaction, emoji_id: str):
+    if not interaction.guild or not emoji_id.isdigit():
+        return await interaction.response.send_message(f"{CROSS} Invalid emoji ID.", ephemeral=True)
+    emoji = discord.utils.get(interaction.guild.emojis, id=int(emoji_id))
+    if not emoji:
+        return await interaction.response.send_message(f"{CROSS} Emoji not found in this server.", ephemeral=True)
+    await emoji.delete(reason=f"Deleted by {interaction.user.name}")
+    await interaction.response.send_message(f"{TICK} Deleted `{emoji.name}`.", ephemeral=True)
 
 
-@bot.tree.command(name="serverprofile", description="Save or view server profile bio")
-async def serverprofile_slash(interaction: discord.Interaction, bio: Optional[str] = None):
-    if not interaction.guild:
-        return await interaction.response.send_message(f"{CROSS} Server only.", ephemeral=True)
-    gid = str(interaction.guild.id)
-    if bio is not None:
-        db["server_profiles"][gid] = {"name": interaction.guild.name, "bio": bio[:300]}
-        save_data(db)
-        return await interaction.response.send_message(f"{TICK} Saved server profile.", ephemeral=True)
-    prof = db.get("server_profiles", {}).get(gid)
-    await interaction.response.send_message(prof["bio"] if prof else f"{CROSS} Not set.", ephemeral=True)
+bot.tree.add_command(emoji_group)
 
 
 @bot.event
