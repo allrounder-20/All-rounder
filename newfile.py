@@ -1,8 +1,9 @@
 import asyncio
+import io
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import asyncpg
 import discord
@@ -216,7 +217,7 @@ async def attachments_to_discord_files(attachments: List[discord.Attachment]) ->
     files: List[discord.File] = []
     for att in attachments:
         data = await att.read()
-        files.append(discord.File(fp=__import__("io").BytesIO(data), filename=att.filename))
+        files.append(discord.File(fp=io.BytesIO(data), filename=att.filename))
     return files
 
 
@@ -234,17 +235,25 @@ class AllRounderBot(commands.Bot):
             case_insensitive=True,
         )
         self.pool: Optional[asyncpg.Pool] = None
+        # Fallback cache if DB is unavailable: (guild_id, user_id) -> expires_at or None
+        self.memory_np: Dict[Tuple[int, int], Optional[datetime]] = {}
+        self.memory_prefixes: Dict[int, str] = {}
+        self.memory_counting_cfg: Dict[int, Tuple[int, bool]] = {}
+        self.memory_counting_entries: Dict[int, List[Tuple[int, int, int]]] = {}
 
     async def get_prefix(self, message: discord.Message) -> List[str]:
         prefix = DEFAULT_PREFIX
-        if message.guild and self.pool:
-            async with self.pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    "SELECT prefix FROM guild_settings WHERE guild_id = $1",
-                    message.guild.id,
-                )
-                if row and row["prefix"]:
-                    prefix = row["prefix"]
+        if message.guild:
+            if self.pool:
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        "SELECT prefix FROM guild_settings WHERE guild_id = $1",
+                        message.guild.id,
+                    )
+                    if row and row["prefix"]:
+                        prefix = row["prefix"]
+            elif message.guild.id in self.memory_prefixes:
+                prefix = self.memory_prefixes[message.guild.id]
         return commands.when_mentioned_or(prefix)(self, message)
 
     async def setup_hook(self) -> None:
@@ -294,29 +303,43 @@ bot = AllRounderBot()
 
 
 async def has_active_no_prefix(guild_id: int, user_id: int) -> bool:
-    if not bot.pool:
-        return False
     now = datetime.now(timezone.utc)
-    async with bot.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT expires_at FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
-            guild_id,
-            user_id,
-        )
-        if not row:
-            return False
-        expires_at = row["expires_at"]
-        if expires_at is not None and expires_at <= now:
-            await conn.execute(
-                "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
+    if bot.pool:
+        async with bot.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT expires_at FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
                 guild_id,
                 user_id,
             )
-            return False
-        return True
+            if not row:
+                return False
+            expires_at = row["expires_at"]
+            if expires_at is not None and expires_at <= now:
+                await conn.execute(
+                    "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
+                    guild_id,
+                    user_id,
+                )
+                return False
+            return True
+
+    key = (guild_id, user_id)
+    if key not in bot.memory_np:
+        return False
+    expires_at = bot.memory_np[key]
+    if expires_at is not None and expires_at <= now:
+        del bot.memory_np[key]
+        return False
+    return True
 
 
-def build_help_embed(guild_prefix: str, latency_ms: int, total_cmds: int) -> discord.Embed:
+def build_help_embed(
+    requester: discord.abc.User,
+    guild_prefix: str,
+    latency_ms: int,
+    total_cmds: int,
+    has_local_image: bool,
+) -> discord.Embed:
     main_lines = "\n".join(f"• **{name}**" for name, _ in MAIN_MODULES)
     extra_lines = "\n".join(f"• **{name}**" for name, _ in EXTRA_MODULES)
 
@@ -329,9 +352,17 @@ def build_help_embed(guild_prefix: str, latency_ms: int, total_cmds: int) -> dis
         ),
         color=discord.Color.blurple(),
     )
+    embed.set_author(
+        name=requester.display_name if isinstance(requester, discord.Member) else requester.name,
+        icon_url=requester.display_avatar.url,
+    )
     embed.add_field(name="Main Modules", value=main_lines, inline=False)
     embed.add_field(name="Extra Modules", value=extra_lines, inline=False)
-    embed.set_thumbnail(url="attachment://allrounder_help.png")
+
+    if has_local_image:
+        embed.set_thumbnail(url="attachment://allrounder_help.png")
+    elif bot.user:
+        embed.set_thumbnail(url=bot.user.display_avatar.url)
     return embed
 
 
@@ -366,21 +397,26 @@ async def send_help_response(ctx_or_inter) -> None:
     latency_ms = round(bot.latency * 1000)
     guild = ctx_or_inter.guild
     prefix = DEFAULT_PREFIX
+    requester = ctx_or_inter.user if isinstance(ctx_or_inter, discord.Interaction) else ctx_or_inter.author
 
-    if guild and bot.pool:
-        async with bot.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT prefix FROM guild_settings WHERE guild_id = $1",
-                guild.id,
-            )
-            if row and row["prefix"]:
-                prefix = row["prefix"]
+    if guild:
+        if bot.pool:
+            async with bot.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT prefix FROM guild_settings WHERE guild_id = $1",
+                    guild.id,
+                )
+                if row and row["prefix"]:
+                    prefix = row["prefix"]
+        elif guild.id in bot.memory_prefixes:
+            prefix = bot.memory_prefixes[guild.id]
 
-    embed = build_help_embed(prefix, latency_ms, TOTAL_NON_PREMIUM_COMMANDS)
+    has_local_image = os.path.isfile(HELP_IMAGE_PATH)
+    embed = build_help_embed(requester, prefix, latency_ms, TOTAL_NON_PREMIUM_COMMANDS, has_local_image)
     view = HelpView()
 
     file_kwargs = {}
-    if os.path.exists(HELP_IMAGE_PATH):
+    if has_local_image:
         file_kwargs["file"] = discord.File(HELP_IMAGE_PATH, filename="allrounder_help.png")
 
     if isinstance(ctx_or_inter, discord.Interaction):
@@ -398,27 +434,28 @@ async def slash_help(interaction: discord.Interaction) -> None:
 @app_commands.describe(member="Target user", duration="e.g. 24h, 7d, 30d, or permanent")
 @app_commands.default_permissions(administrator=True)
 async def noprefix_grant(interaction: discord.Interaction, member: discord.Member, duration: str) -> None:
-    if not bot.pool:
-        await interaction.response.send_message("Database not configured.", ephemeral=True)
-        return
     try:
         expires_at, label = parse_duration(duration)
     except ValueError as exc:
         await interaction.response.send_message(str(exc), ephemeral=True)
         return
 
-    async with bot.pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO no_prefix_users (guild_id, user_id, expires_at)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (guild_id, user_id)
-            DO UPDATE SET expires_at = EXCLUDED.expires_at
-            """,
-            interaction.guild_id,
-            member.id,
-            expires_at,
-        )
+    if bot.pool:
+        async with bot.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO no_prefix_users (guild_id, user_id, expires_at)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (guild_id, user_id)
+                DO UPDATE SET expires_at = EXCLUDED.expires_at
+                """,
+                interaction.guild_id,
+                member.id,
+                expires_at,
+            )
+    else:
+        bot.memory_np[(interaction.guild_id, member.id)] = expires_at
+
     await interaction.response.send_message(
         f"Granted no-prefix to {member.mention} for **{label}**."
     )
@@ -427,45 +464,46 @@ async def noprefix_grant(interaction: discord.Interaction, member: discord.Membe
 @bot.tree.command(name="noprefix_revoke", description="Revoke no-prefix access from a user")
 @app_commands.default_permissions(administrator=True)
 async def noprefix_revoke(interaction: discord.Interaction, member: discord.Member) -> None:
-    if not bot.pool:
-        await interaction.response.send_message("Database not configured.", ephemeral=True)
-        return
-    async with bot.pool.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
-            interaction.guild_id,
-            member.id,
-        )
+    if bot.pool:
+        async with bot.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
+                interaction.guild_id,
+                member.id,
+            )
+    else:
+        bot.memory_np.pop((interaction.guild_id, member.id), None)
+
     await interaction.response.send_message(f"Revoked no-prefix from {member.mention}.")
 
 
 @bot.tree.command(name="counting_setup", description="Set the counting channel for this server")
 @app_commands.describe(channel="Channel to use for counting")
 async def counting_setup(interaction: discord.Interaction, channel: discord.TextChannel) -> None:
-    if not bot.pool:
-        await interaction.response.send_message("Database not configured.", ephemeral=True)
-        return
-    async with bot.pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO counting_config (guild_id, channel_id, enabled)
-            VALUES ($1, $2, TRUE)
-            ON CONFLICT (guild_id)
-            DO UPDATE SET channel_id = EXCLUDED.channel_id, enabled = TRUE
-            """,
-            interaction.guild_id,
-            channel.id,
-        )
+    if bot.pool:
+        async with bot.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO counting_config (guild_id, channel_id, enabled)
+                VALUES ($1, $2, TRUE)
+                ON CONFLICT (guild_id)
+                DO UPDATE SET channel_id = EXCLUDED.channel_id, enabled = TRUE
+                """,
+                interaction.guild_id,
+                channel.id,
+            )
+    else:
+        bot.memory_counting_cfg[interaction.guild_id] = (channel.id, True)
     await interaction.response.send_message(f"Counting channel set to {channel.mention}.")
 
 
 @bot.tree.command(name="counting_reset", description="Reset counting history in this server")
 async def counting_reset(interaction: discord.Interaction) -> None:
-    if not bot.pool:
-        await interaction.response.send_message("Database not configured.", ephemeral=True)
-        return
-    async with bot.pool.acquire() as conn:
-        await conn.execute("DELETE FROM counting_entries WHERE guild_id = $1", interaction.guild_id)
+    if bot.pool:
+        async with bot.pool.acquire() as conn:
+            await conn.execute("DELETE FROM counting_entries WHERE guild_id = $1", interaction.guild_id)
+    else:
+        bot.memory_counting_entries.pop(interaction.guild_id, None)
     await interaction.response.send_message("Counting reset to `0`. Next valid number is `1`.")
 
 
@@ -584,13 +622,14 @@ async def on_message(message: discord.Message) -> None:
 
     is_np = await has_active_no_prefix(message.guild.id, message.author.id)
 
-    # Case-insensitive no-prefix help ("H" or "h"): blocked for users who have no-prefix
+    # Strictly block no-prefix H/h for users who have active no-prefix
     if re.fullmatch(r"h", content, flags=re.IGNORECASE):
-        if not is_np:
-            await send_help_response(message)
+        if is_np:
+            return
+        await send_help_response(message)
         return
 
-    # Allow active no-prefix users to invoke commands without ":" prefix
+    # Allow active no-prefix users to invoke commands without ":" prefix (except H/h)
     prefixes = await bot.get_prefix(message)
     starts_with_prefix = any(
         isinstance(p, str) and p and content.startswith(p)
@@ -598,10 +637,9 @@ async def on_message(message: discord.Message) -> None:
     )
     if is_np and not starts_with_prefix:
         first_token = content.split()[0].lower() if content else ""
-        if bot.get_command(first_token):
-            prefixed_msg = message
-            prefixed_msg.content = f"{DEFAULT_PREFIX}{content}"
-            await bot.process_commands(prefixed_msg)
+        if first_token != "h" and bot.get_command(first_token):
+            message.content = f"{DEFAULT_PREFIX}{content}"
+            await bot.process_commands(message)
             return
 
     await bot.process_commands(message)
