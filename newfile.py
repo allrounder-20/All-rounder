@@ -57,7 +57,7 @@ EXTRA_MODULES: List[Tuple[str, str]] = [
     ("Counting", "Counting channel with last-delete rollback"),
 ]
 
-# 254 unique non-premium commands (AI module and AI commands removed)
+# 254 unique non-premium commands (AI module and AI commands removed) + glitch
 COMMAND_MODULES: Dict[str, List[str]] = {
     "Tickets": [
         "ticket add", "ticket addcategory", "ticket addrole", "ticket claim", "ticket close",
@@ -193,6 +193,19 @@ TOTAL_CATALOG_COMMANDS = sum(len(cmds) for cmds in COMMAND_MODULES.values())
 CUSTOM_HANDLED_COMMANDS = {
     "h", "help", "ban", "kick", "mute", "unmute", "purge", "lock", "unlock",
     "avatar", "av", "ping", "setprefix", "dm", "dmall",
+}
+
+USAGE_HINTS: Dict[str, str] = {
+    "ban": "<@user/ID> [reason]",
+    "kick": "<@user/ID> [reason]",
+    "mute": "<@user/ID> [minutes] [reason]",
+    "unmute": "<@user/ID>",
+    "purge": "<amount>",
+    "lock": "[#channel]",
+    "unlock": "[#channel]",
+    "setprefix": "<new_prefix>",
+    "dm": "<@user/ID> [message]",
+    "dmall": "[message]",
 }
 
 
@@ -338,7 +351,13 @@ def register_catalog_commands(target_bot: commands.Bot) -> None:
                 if existing is None:
                     async def _group_callback(ctx: commands.Context, *, args: str = "", _g=group_name) -> None:
                         if ctx.invoked_subcommand is None:
-                            await ctx.reply(f"Use a subcommand under `{_g}`" + (f" (args: `{args}`)" if args else ""))
+                            prefix = await target_bot.get_guild_prefix(ctx.guild.id if ctx.guild else None)
+                            subs = [c.name for c in ctx.command.commands] if isinstance(ctx.command, commands.Group) else []
+                            preview = ", ".join(f"`{s}`" for s in subs[:10])
+                            await ctx.reply(
+                                f"Incomplete command. Usage: `{prefix}{_g} <subcommand> [args]`"
+                                + (f"\nAvailable: {preview}" if preview else "")
+                            )
 
                     group = commands.group(name=group_name, case_insensitive=True)(_group_callback)
                     target_bot.add_command(group)
@@ -400,7 +419,7 @@ def build_help_embed(
     embed = discord.Embed(
         title="AllRounder Help Menu",
         description=(
-            f"**Server Prefix:** `{guild_prefix}` (Prefix: `{guild_prefix}h`, Slash: `/help`, No-Prefix `H`/`h`: non-NP users)\n"
+            f"**Server Prefix:** `{guild_prefix}` (Prefix: `{guild_prefix}h` / `{guild_prefix}H`, Slash: `/help`, Owner NP: `h`/`H`)\n"
             f"**Latency:** `{latency_ms}ms`\n"
             f"**Total Commands:** `{total_cmds}`"
         ),
@@ -719,7 +738,7 @@ async def on_message(message: discord.Message) -> None:
                 await message.add_reaction("✅")
                 return
 
-    # 2) Explicit prefix always works (including :h / :help)
+    # 2) Explicit prefix always works (case-insensitive :H / :h / :help)
     guild_prefix = await bot.get_guild_prefix(message.guild.id)
     prefixes = [guild_prefix, f"<@{bot.user.id}> ", f"<@!{bot.user.id}> "] if bot.user else [guild_prefix]
     matched_prefix = next(
@@ -734,28 +753,60 @@ async def on_message(message: discord.Message) -> None:
         await bot.process_commands(message)
         return
 
-    # 3) No-prefix rules
+    # 3) Strict No-Prefix rules: ONLY owner and explicitly granted users can run NP commands
     is_owner = message.author.id == BOT_OWNER_ID
     granted_np = await is_granted_no_prefix(message.guild.id, message.author.id)
 
     if lower == "h":
         if is_owner:
             await send_help_response(message)
-            return
-        if granted_np:
-            return
-        await send_help_response(message)
         return
 
-    if is_owner or granted_np:
-        tokens = raw.split()
-        if not tokens:
+    if not (is_owner or granted_np):
+        return
+
+    tokens = raw.split()
+    if not tokens:
+        return
+    first_token = tokens[0].lower()
+    root_cmd = bot.get_command(first_token)
+    if root_cmd is not None:
+        message.content = f"{guild_prefix}{raw}"
+        await bot.process_commands(message)
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    if isinstance(error, commands.CommandNotFound):
+        return
+
+    prefix = await bot.get_guild_prefix(ctx.guild.id if ctx.guild else None)
+    cmd_name = ctx.command.qualified_name if ctx.command else "command"
+    hint = USAGE_HINTS.get(cmd_name, "<arguments>")
+
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.reply(f"Incomplete command. Usage: `{prefix}{cmd_name} {hint}`")
+        return
+
+    if isinstance(error, commands.BadArgument):
+        await ctx.reply(f"Invalid argument. Usage: `{prefix}{cmd_name} {hint}`")
+        return
+
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.reply("You do not have permission to run this command.")
+        return
+
+    if isinstance(error, commands.BotMissingPermissions):
+        await ctx.reply("I do not have enough permissions to run this command.")
+        return
+
+    if isinstance(error, commands.CommandInvokeError):
+        original = error.original
+        if isinstance(original, discord.Forbidden):
+            await ctx.reply("I cannot perform this action due to role hierarchy or missing permissions.")
             return
-        first_token = tokens[0].lower()
-        root_cmd = bot.get_command(first_token)
-        if root_cmd is not None:
-            message.content = f"{guild_prefix}{raw}"
-            await bot.process_commands(message)
+
+    await ctx.reply(f"Error: `{error}`")
 
 
 @bot.event
