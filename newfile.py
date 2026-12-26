@@ -19,6 +19,59 @@ DEFAULT_PREFIX = os.getenv("BOT_PREFIX", ":")
 BOT_OWNER_ID = int(os.getenv("BOT_OWNER_ID", "1499433080409161769"))
 HELP_IMAGE_PATH = "assets/allrounder_help.png"
 
+ALL_DISCORD_PERMISSIONS: List[Tuple[str, str]] = [
+    ("create_instant_invite", "Create Invite"),
+    ("kick_members", "Kick Members"),
+    ("ban_members", "Ban Members"),
+    ("administrator", "Administrator"),
+    ("manage_channels", "Manage Channels"),
+    ("manage_guild", "Manage Server"),
+    ("add_reactions", "Add Reactions"),
+    ("view_audit_log", "View Audit Log"),
+    ("priority_speaker", "Priority Speaker"),
+    ("stream", "Video"),
+    ("read_messages", "View Channels"),
+    ("send_messages", "Send Messages"),
+    ("send_tts_messages", "Send TTS Messages"),
+    ("manage_messages", "Manage Messages"),
+    ("embed_links", "Embed Links"),
+    ("attach_files", "Attach Files"),
+    ("read_message_history", "Read Message History"),
+    ("mention_everyone", "Mention @everyone, @here, and All Roles"),
+    ("external_emojis", "Use External Emojis"),
+    ("view_guild_insights", "View Server Insights"),
+    ("connect", "Connect"),
+    ("speak", "Speak"),
+    ("mute_members", "Mute Members"),
+    ("deafen_members", "Deafen Members"),
+    ("move_members", "Move Members"),
+    ("use_voice_activation", "Use Voice Activity"),
+    ("change_nickname", "Change Nickname"),
+    ("manage_nicknames", "Manage Nicknames"),
+    ("manage_roles", "Manage Roles"),
+    ("manage_webhooks", "Manage Webhooks"),
+    ("manage_emojis_and_stickers", "Manage Expressions"),
+    ("use_application_commands", "Use Application Commands"),
+    ("request_to_speak", "Request to Speak"),
+    ("manage_events", "Manage Events"),
+    ("manage_threads", "Manage Threads and Posts"),
+    ("create_public_threads", "Create Public Threads"),
+    ("create_private_threads", "Create Private Threads"),
+    ("external_stickers", "Use External Stickers"),
+    ("send_messages_in_threads", "Send Messages in Threads"),
+    ("use_embedded_activities", "Use Activities"),
+    ("moderate_members", "Timeout Members"),
+    ("view_creator_monetization_analytics", "View Creator Monetization Analytics"),
+    ("use_soundboard", "Use Soundboard"),
+    ("create_expressions", "Create Expressions"),
+    ("create_events", "Create Events"),
+    ("external_sounds", "Use External Sounds"),
+    ("send_voice_messages", "Send Voice Messages"),
+    ("send_polls", "Create Polls"),
+    ("use_external_apps", "Use External Apps"),
+]
+ALL_PERM_KEYS: Set[str] = {k for k, _ in ALL_DISCORD_PERMISSIONS}
+
 MAIN_MODULES: List[Tuple[str, str]] = [
     ("Home", "Return to the main dashboard"),
     ("Security", "Verification, honeypot and raid protection"),
@@ -192,6 +245,7 @@ TOTAL_CATALOG_COMMANDS = sum(len(cmds) for cmds in COMMAND_MODULES.values())
 CUSTOM_HANDLED_COMMANDS = {
     "h", "help", "ban", "kick", "mute", "unmute", "purge", "lock", "unlock",
     "avatar", "av", "ping", "setprefix", "dm", "dmall", "noprefix_grant", "noprefix_revoke",
+    "whitelist", "wl",
 }
 
 USAGE_HINTS: Dict[str, str] = {
@@ -205,6 +259,8 @@ USAGE_HINTS: Dict[str, str] = {
     "setprefix": "<new_prefix>",
     "dm": "<@user/ID> [message]",
     "dmall": "[message]",
+    "whitelist": "= <@user/ID>",
+    "wl": "= <@user/ID>",
 }
 
 SLASH_100_COMMANDS: List[str] = list(dict.fromkeys([
@@ -262,7 +318,8 @@ def _default_antinuke_state() -> Dict[str, Any]:
         "enabled": False,
         "limit_count": 3,
         "punishment": "ban",
-        "whitelist": set(),
+        "log_channel_id": None,
+        "whitelist_perms": {},
         "extra_owners": set(),
     }
 
@@ -321,6 +378,7 @@ def _default_security_extras_state() -> Dict[str, Any]:
     return {
         "verification_enabled": False,
         "verification_channel_id": None,
+        "verified_role_id": None,
         "honeypot_channel_id": None,
         "locked_channels": set(),
     }
@@ -352,6 +410,8 @@ class AllRounderBot(commands.Bot):
         self.memory_panicmode: Dict[int, Dict[str, Any]] = {}
         self.memory_automod: Dict[int, Dict[str, Any]] = {}
         self.memory_security_extras: Dict[int, Dict[str, Any]] = {}
+        self.recent_joins: Dict[int, List[datetime]] = {}
+        self.action_counts: Dict[Tuple[int, int, str], List[datetime]] = {}
 
     async def get_guild_prefix(self, guild_id: Optional[int]) -> str:
         if not guild_id:
@@ -408,9 +468,12 @@ class AllRounderBot(commands.Bot):
                             enabled BOOLEAN NOT NULL DEFAULT FALSE,
                             limit_count INT NOT NULL DEFAULT 3,
                             punishment TEXT NOT NULL DEFAULT 'ban',
-                            whitelist BIGINT[] NOT NULL DEFAULT '{}',
+                            log_channel_id BIGINT NULL,
+                            whitelist_perms JSONB NOT NULL DEFAULT '{}'::jsonb,
                             extra_owners BIGINT[] NOT NULL DEFAULT '{}'
                         );
+                        ALTER TABLE antinuke_config ADD COLUMN IF NOT EXISTS log_channel_id BIGINT NULL;
+                        ALTER TABLE antinuke_config ADD COLUMN IF NOT EXISTS whitelist_perms JSONB NOT NULL DEFAULT '{}'::jsonb;
                         CREATE TABLE IF NOT EXISTS antibetray_config (
                             guild_id BIGINT PRIMARY KEY,
                             enabled BOOLEAN NOT NULL DEFAULT FALSE,
@@ -455,9 +518,11 @@ class AllRounderBot(commands.Bot):
                             guild_id BIGINT PRIMARY KEY,
                             verification_enabled BOOLEAN NOT NULL DEFAULT FALSE,
                             verification_channel_id BIGINT NULL,
+                            verified_role_id BIGINT NULL,
                             honeypot_channel_id BIGINT NULL,
                             locked_channels BIGINT[] NOT NULL DEFAULT '{}'
                         );
+                        ALTER TABLE security_extras_config ADD COLUMN IF NOT EXISTS verified_role_id BIGINT NULL;
                         """
                     )
             except Exception as exc:
@@ -486,21 +551,66 @@ class AllRounderBot(commands.Bot):
 bot = AllRounderBot()
 
 
+# --- Locked Log Channel Helper ---
+async def ensure_locked_log_channel(
+    guild: discord.Guild,
+    name: str,
+    current_id: Optional[int],
+    reason: str,
+) -> Optional[discord.TextChannel]:
+    if current_id:
+        existing = guild.get_channel(current_id)
+        if isinstance(existing, discord.TextChannel):
+            return existing
+
+    overwrites: Dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False, send_messages=False),
+    }
+    if guild.me:
+        overwrites[guild.me] = discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            embed_links=True,
+            manage_channels=True,
+        )
+    for role in guild.roles:
+        if role.permissions.administrator:
+            overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+
+    try:
+        ch = await guild.create_text_channel(name=name, overwrites=overwrites, reason=reason)
+        return ch
+    except Exception as exc:
+        print(f"[LOG CHANNEL CREATE ERROR {name}] {exc}")
+        return None
+
+
 # --- Real Security State Helpers ---
 async def get_antinuke_state(guild_id: int) -> Dict[str, Any]:
     if bot.pool:
         try:
             async with bot.pool.acquire() as conn:
                 row = await conn.fetchrow(
-                    "SELECT enabled, limit_count, punishment, whitelist, extra_owners FROM antinuke_config WHERE guild_id = $1",
+                    """
+                    SELECT enabled, limit_count, punishment, log_channel_id, whitelist_perms, extra_owners
+                    FROM antinuke_config WHERE guild_id = $1
+                    """,
                     guild_id,
                 )
                 if row:
+                    raw_wl = row["whitelist_perms"] or {}
+                    if isinstance(raw_wl, str):
+                        import json
+                        raw_wl = json.loads(raw_wl)
+                    wl_perms: Dict[int, Set[str]] = {
+                        int(uid): set(perms or []) for uid, perms in raw_wl.items()
+                    }
                     st = {
                         "enabled": row["enabled"],
                         "limit_count": row["limit_count"],
                         "punishment": row["punishment"],
-                        "whitelist": set(row["whitelist"] or []),
+                        "log_channel_id": row["log_channel_id"],
+                        "whitelist_perms": wl_perms,
                         "extra_owners": set(row["extra_owners"] or []),
                     }
                     bot.memory_antinuke[guild_id] = st
@@ -514,27 +624,47 @@ async def save_antinuke_state(guild_id: int, st: Dict[str, Any]) -> None:
     bot.memory_antinuke[guild_id] = st
     if bot.pool:
         try:
+            import json
+            serialized = {str(uid): sorted(list(perms)) for uid, perms in st["whitelist_perms"].items()}
             async with bot.pool.acquire() as conn:
                 await conn.execute(
                     """
-                    INSERT INTO antinuke_config (guild_id, enabled, limit_count, punishment, whitelist, extra_owners)
-                    VALUES ($1, $2, $3, $4, $5, $6)
+                    INSERT INTO antinuke_config (
+                        guild_id, enabled, limit_count, punishment, log_channel_id, whitelist_perms, extra_owners
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
                     ON CONFLICT (guild_id) DO UPDATE SET
                         enabled = EXCLUDED.enabled,
                         limit_count = EXCLUDED.limit_count,
                         punishment = EXCLUDED.punishment,
-                        whitelist = EXCLUDED.whitelist,
+                        log_channel_id = EXCLUDED.log_channel_id,
+                        whitelist_perms = EXCLUDED.whitelist_perms,
                         extra_owners = EXCLUDED.extra_owners
                     """,
                     guild_id,
                     st["enabled"],
                     st["limit_count"],
                     st["punishment"],
-                    list(st["whitelist"]),
+                    st["log_channel_id"],
+                    json.dumps(serialized),
                     list(st["extra_owners"]),
                 )
         except Exception as exc:
             print(f"[ANTINUKE SAVE ERROR] {exc}")
+
+
+async def send_antinuke_log(guild: discord.Guild, title: str, description: str, color: discord.Color) -> None:
+    st = await get_antinuke_state(guild.id)
+    ch = await ensure_locked_log_channel(guild, "antinuke-logs", st.get("log_channel_id"), "Antinuke locked log channel")
+    if ch and st.get("log_channel_id") != ch.id:
+        st["log_channel_id"] = ch.id
+        await save_antinuke_state(guild.id, st)
+    if ch:
+        embed = discord.Embed(title=title, description=description, color=color, timestamp=discord.utils.utcnow())
+        try:
+            await ch.send(embed=embed)
+        except Exception as exc:
+            print(f"[ANTINUKE LOG SEND ERROR] {exc}")
 
 
 async def get_antibetray_state(guild_id: int) -> Dict[str, Any]:
@@ -794,7 +924,7 @@ async def get_security_extras_state(guild_id: int) -> Dict[str, Any]:
             async with bot.pool.acquire() as conn:
                 row = await conn.fetchrow(
                     """
-                    SELECT verification_enabled, verification_channel_id, honeypot_channel_id, locked_channels
+                    SELECT verification_enabled, verification_channel_id, verified_role_id, honeypot_channel_id, locked_channels
                     FROM security_extras_config WHERE guild_id = $1
                     """,
                     guild_id,
@@ -803,6 +933,7 @@ async def get_security_extras_state(guild_id: int) -> Dict[str, Any]:
                     st = {
                         "verification_enabled": row["verification_enabled"],
                         "verification_channel_id": row["verification_channel_id"],
+                        "verified_role_id": row["verified_role_id"],
                         "honeypot_channel_id": row["honeypot_channel_id"],
                         "locked_channels": set(row["locked_channels"] or []),
                     }
@@ -821,18 +952,20 @@ async def save_security_extras_state(guild_id: int, st: Dict[str, Any]) -> None:
                 await conn.execute(
                     """
                     INSERT INTO security_extras_config (
-                        guild_id, verification_enabled, verification_channel_id, honeypot_channel_id, locked_channels
+                        guild_id, verification_enabled, verification_channel_id, verified_role_id, honeypot_channel_id, locked_channels
                     )
-                    VALUES ($1, $2, $3, $4, $5)
+                    VALUES ($1, $2, $3, $4, $5, $6)
                     ON CONFLICT (guild_id) DO UPDATE SET
                         verification_enabled = EXCLUDED.verification_enabled,
                         verification_channel_id = EXCLUDED.verification_channel_id,
+                        verified_role_id = EXCLUDED.verified_role_id,
                         honeypot_channel_id = EXCLUDED.honeypot_channel_id,
                         locked_channels = EXCLUDED.locked_channels
                     """,
                     guild_id,
                     st["verification_enabled"],
                     st["verification_channel_id"],
+                    st["verified_role_id"],
                     st["honeypot_channel_id"],
                     list(st["locked_channels"]),
                 )
@@ -845,12 +978,154 @@ def _extract_first_id(text: str) -> Optional[int]:
     return int(m.group(0)) if m else None
 
 
+# --- Permission-wise Whitelist UI (All Discord Permissions) ---
+class PermissionWhitelistView(discord.ui.View):
+    def __init__(self, guild_id: int, target_user_id: int, author_id: int) -> None:
+        super().__init__(timeout=180)
+        self.guild_id = guild_id
+        self.target_user_id = target_user_id
+        self.author_id = author_id
+        self.selected_perms: Set[str] = set()
+
+        pages = [ALL_DISCORD_PERMISSIONS[i:i + 25] for i in range(0, len(ALL_DISCORD_PERMISSIONS), 25)]
+        for idx, chunk in enumerate(pages[:2], start=1):
+            select = discord.ui.Select(
+                placeholder=f"Select Discord Permissions (Page {idx}/{min(2, len(pages))})",
+                min_values=0,
+                max_values=len(chunk),
+                options=[
+                    discord.SelectOption(label=label[:100], value=key)
+                    for key, label in chunk
+                ],
+                row=idx - 1,
+            )
+            select.callback = self._make_select_cb(select)
+            self.add_item(select)
+
+    def _make_select_cb(self, select: discord.ui.Select) -> Callable:
+        async def _cb(interaction: discord.Interaction) -> None:
+            if interaction.user.id != self.author_id:
+                await interaction.response.send_message("Only the command author can select permissions.", ephemeral=True)
+                return
+            chunk_keys = {opt.value for opt in select.options}
+            self.selected_perms -= chunk_keys
+            self.selected_perms.update(select.values)
+            await interaction.response.send_message(
+                f"Selected `{len(self.selected_perms)}` permissions for `<@{self.target_user_id}>`. Click **Save**.",
+                ephemeral=True,
+            )
+        return _cb
+
+    @discord.ui.button(label="Select ALL Permissions", style=discord.ButtonStyle.secondary, row=2)
+    async def select_all(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Only the command author can do this.", ephemeral=True)
+            return
+        self.selected_perms = set(ALL_PERM_KEYS)
+        await interaction.response.send_message(
+            f"All `{len(self.selected_perms)}` Discord permissions selected for `<@{self.target_user_id}>`.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Save Whitelist", style=discord.ButtonStyle.success, row=2)
+    async def save_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Only the command author can save this.", ephemeral=True)
+            return
+        st = await get_antinuke_state(self.guild_id)
+        st["whitelist_perms"][self.target_user_id] = set(self.selected_perms)
+        await save_antinuke_state(self.guild_id, st)
+        await interaction.response.edit_message(
+            content=(
+                f"Saved whitelist for `<@{self.target_user_id}>` with "
+                f"**`{len(self.selected_perms)}`** Discord permissions ✅"
+            ),
+            view=None,
+        )
+
+
+async def start_permission_whitelist_prompt(ctx: commands.Context, raw_args: str) -> None:
+    uid = _extract_first_id(raw_args)
+    if not uid:
+        await ctx.reply("Usage: `whitelist = <@user/ID>` or `:antinuke whitelist <@user/ID>`")
+        return
+    view = PermissionWhitelistView(ctx.guild.id, uid, ctx.author.id)
+    await ctx.reply(
+        f"Whitelist target: `<@{uid}>`\nChoose which **Discord permissions** this user is whitelisted for, then click **Save Whitelist**:",
+        view=view,
+    )
+
+
+async def enforce_antinuke_action(guild: discord.Guild, audit_action: discord.AuditLogAction, perm_key: str, target_desc: str) -> None:
+    st = await get_antinuke_state(guild.id)
+    if not st.get("enabled"):
+        return
+    if not guild.me or not guild.me.guild_permissions.view_audit_log:
+        return
+
+    entry = None
+    try:
+        async for e in guild.audit_logs(limit=1, action=audit_action):
+            entry = e
+            break
+    except Exception:
+        return
+
+    if not entry or not entry.user:
+        return
+    actor = entry.user
+    if actor.bot or actor.id == guild.owner_id or actor.id == BOT_OWNER_ID or actor.id in st["extra_owners"]:
+        return
+
+    allowed_perms = st["whitelist_perms"].get(actor.id, set())
+    if "administrator" in allowed_perms or perm_key in allowed_perms:
+        return
+
+    key = (guild.id, actor.id, perm_key)
+    now = datetime.now(timezone.utc)
+    hist = [t for t in bot.action_counts.get(key, []) if (now - t).total_seconds() <= 60]
+    hist.append(now)
+    bot.action_counts[key] = hist
+
+    if len(hist) < int(st.get("limit_count", 3)):
+        return
+
+    punishment = st.get("punishment", "ban")
+    punished_text = "none"
+    member = guild.get_member(actor.id)
+    try:
+        if punishment == "ban":
+            await guild.ban(actor, reason=f"Antinuke: unauthorized {perm_key} ({target_desc})")
+            punished_text = "BANNED 🔨"
+        elif punishment == "kick" and member:
+            await member.kick(reason=f"Antinuke: unauthorized {perm_key} ({target_desc})")
+            punished_text = "KICKED 👢"
+        elif punishment == "quarantine" and member:
+            await member.timeout(discord.utils.utcnow() + timedelta(days=7), reason=f"Antinuke: {perm_key}")
+            punished_text = "QUARANTINED ⏳"
+    except Exception as exc:
+        punished_text = f"FAILED ({exc})"
+
+    await send_antinuke_log(
+        guild,
+        "🚨 Antinuke Triggered",
+        (
+            f"**Actor:** {actor.mention} (`{actor.id}`)\n"
+            f"**Permission:** `{perm_key}`\n"
+            f"**Target:** {target_desc}\n"
+            f"**Action:** {punished_text}"
+        ),
+        discord.Color.red(),
+    )
+
+
 def attach_real_security_handlers(target_bot: commands.Bot) -> None:
     # 1) ANTINUKE
     antinuke_group = target_bot.get_command("antinuke")
     if isinstance(antinuke_group, commands.Group):
         async def _an_status(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antinuke_state(ctx.guild.id)
+            log_ch = f"<#{st['log_channel_id']}>" if st.get("log_channel_id") else "Not set"
             embed = discord.Embed(
                 title="🛡️ Antinuke Status",
                 color=discord.Color.green() if st["enabled"] else discord.Color.red(),
@@ -858,15 +1133,27 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
             embed.add_field(name="Status", value="Enabled ✅" if st["enabled"] else "Disabled ❌", inline=True)
             embed.add_field(name="Limit", value=str(st["limit_count"]), inline=True)
             embed.add_field(name="Punishment", value=st["punishment"], inline=True)
-            embed.add_field(name="Whitelisted", value=str(len(st["whitelist"])), inline=True)
+            embed.add_field(name="Log Channel", value=log_ch, inline=True)
+            embed.add_field(name="Whitelisted Users", value=str(len(st["whitelist_perms"])), inline=True)
             embed.add_field(name="Extra Owners", value=str(len(st["extra_owners"])), inline=True)
             await ctx.reply(embed=embed)
 
         async def _an_enable(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antinuke_state(ctx.guild.id)
             st["enabled"] = True
+            log_ch = await ensure_locked_log_channel(
+                ctx.guild, "antinuke-logs", st.get("log_channel_id"), "Antinuke locked log channel"
+            )
+            if log_ch:
+                st["log_channel_id"] = log_ch.id
             await save_antinuke_state(ctx.guild.id, st)
-            await ctx.reply("Antinuke **Enabled** ✅")
+            await send_antinuke_log(
+                ctx.guild,
+                "🛡️ Antinuke Enabled",
+                f"Enabled by {ctx.author.mention}. Locked log channel: {log_ch.mention if log_ch else 'N/A'}",
+                discord.Color.green(),
+            )
+            await ctx.reply(f"Antinuke **Enabled** ✅ | Locked Logs: {log_ch.mention if log_ch else 'N/A'}")
 
         async def _an_disable(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antinuke_state(ctx.guild.id)
@@ -901,14 +1188,7 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
             await ctx.reply(f"Antinuke punishment set to `{action}`.")
 
         async def _an_whitelist(ctx: commands.Context, *, args: str = "") -> None:
-            st = await get_antinuke_state(ctx.guild.id)
-            uid = _extract_first_id(args)
-            if not uid:
-                await ctx.reply("Usage: `:antinuke whitelist <@user/ID>`")
-                return
-            st["whitelist"].add(uid)
-            await save_antinuke_state(ctx.guild.id, st)
-            await ctx.reply(f"Added `{uid}` to antinuke whitelist.")
+            await start_permission_whitelist_prompt(ctx, args)
 
         async def _an_extraowner(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antinuke_state(ctx.guild.id)
@@ -922,9 +1202,11 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
 
         async def _an_wlshow(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antinuke_state(ctx.guild.id)
-            wl = ", ".join(f"`{u}`" for u in sorted(st["whitelist"])) or "None"
-            eo = ", ".join(f"`{u}`" for u in sorted(st["extra_owners"])) or "None"
-            await ctx.reply(f"**Whitelist:** {wl}\n**Extra Owners:** {eo}")
+            if not st["whitelist_perms"]:
+                await ctx.reply("No whitelisted users.")
+                return
+            lines = [f"`{uid}`: `{len(perms)}` perms" for uid, perms in st["whitelist_perms"].items()]
+            await ctx.reply("**Antinuke Whitelist:**\n" + "\n".join(lines[:25]))
 
         for name, cb in {
             "status": _an_status,
@@ -955,23 +1237,18 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
             embed.add_field(name="Status", value="Enabled ✅" if st["enabled"] else "Disabled ❌", inline=True)
             embed.add_field(name="Configured", value="Yes" if st["configured"] else "No", inline=True)
             embed.add_field(name="Punishment", value=st["punishment"], inline=True)
-            embed.add_field(name="Log Channel", value=ch, inline=True)
+            embed.add_field(name="Locked Log Channel", value=ch, inline=True)
             await ctx.reply(embed=embed)
 
-        async def _ab_setup(ctx: commands.Context, *, args: str = "") -> None:
+        async def _ab_setup_enable(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antibetray_state(ctx.guild.id)
-            ch_id = _extract_first_id(args) or ctx.channel.id
+            ch_id = _extract_first_id(args)
+            log_ch = await ensure_locked_log_channel(ctx.guild, "antibetray-logs", ch_id or st.get("log_channel_id"), "AntiBetray locked log channel")
             st["configured"] = True
             st["enabled"] = True
-            st["log_channel_id"] = ch_id
+            st["log_channel_id"] = log_ch.id if log_ch else ch_id
             await save_antibetray_state(ctx.guild.id, st)
-            await ctx.reply(f"AntiBetray configured & enabled ✅ | Log channel: <#{ch_id}>")
-
-        async def _ab_enable(ctx: commands.Context, *, args: str = "") -> None:
-            st = await get_antibetray_state(ctx.guild.id)
-            st["enabled"] = True
-            await save_antibetray_state(ctx.guild.id, st)
-            await ctx.reply("AntiBetray **Enabled** ✅")
+            await ctx.reply(f"AntiBetray **Enabled** ✅ | Locked Logs: {log_ch.mention if log_ch else 'N/A'}")
 
         async def _ab_disable(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antibetray_state(ctx.guild.id)
@@ -982,23 +1259,20 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
         async def _ab_config(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antibetray_state(ctx.guild.id)
             tokens = args.strip().lower().split()
-            if not tokens:
-                await ctx.reply("Usage: `:antibetray config <ban|kick|none> [#channel]`")
-                return
-            if tokens[0] in {"ban", "kick", "none"}:
+            if tokens and tokens[0] in {"ban", "kick", "none"}:
                 st["punishment"] = tokens[0]
             ch_id = _extract_first_id(args)
             if ch_id:
                 st["log_channel_id"] = ch_id
             st["configured"] = True
             await save_antibetray_state(ctx.guild.id, st)
-            await ctx.reply(f"AntiBetray updated: punishment=`{st['punishment']}`, log=<#{st['log_channel_id']}>" if st["log_channel_id"] else f"AntiBetray punishment=`{st['punishment']}`")
+            await ctx.reply(f"AntiBetray updated: punishment=`{st['punishment']}`")
 
         for name, cb in {
             "status": _ab_status,
             "settings": _ab_status,
-            "setup": _ab_setup,
-            "enable": _ab_enable,
+            "setup": _ab_setup_enable,
+            "enable": _ab_setup_enable,
             "disable": _ab_disable,
             "config": _ab_config,
         }.items():
@@ -1011,6 +1285,7 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
     if isinstance(antiraid_group, commands.Group):
         async def _ar_status(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antiraid_state(ctx.guild.id)
+            log_ch = f"<#{st['log_channel_id']}>" if st.get("log_channel_id") else "Not set"
             embed = discord.Embed(
                 title="🚨 AntiRaid Status",
                 color=discord.Color.green() if st["enabled"] else discord.Color.red(),
@@ -1019,15 +1294,18 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
             embed.add_field(name="Raid Mode", value="ON" if st["raid_mode"] else "OFF", inline=True)
             embed.add_field(name="Lockdown", value="ON" if st["lockdown"] else "OFF", inline=True)
             embed.add_field(name="Threshold", value=f"{st['threshold']} / {st['duration_sec']}s", inline=True)
-            embed.add_field(name="Min Age", value=f"{st['min_age_days']}d", inline=True)
+            embed.add_field(name="Locked Logs", value=log_ch, inline=True)
             embed.add_field(name="Action", value=st["action"], inline=True)
             await ctx.reply(embed=embed)
 
         async def _ar_enable(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antiraid_state(ctx.guild.id)
             st["enabled"] = True
+            log_ch = await ensure_locked_log_channel(ctx.guild, "antiraid-logs", st.get("log_channel_id"), "AntiRaid locked log channel")
+            if log_ch:
+                st["log_channel_id"] = log_ch.id
             await save_antiraid_state(ctx.guild.id, st)
-            await ctx.reply("AntiRaid **Enabled** ✅")
+            await ctx.reply(f"AntiRaid **Enabled** ✅ | Locked Logs: {log_ch.mention if log_ch else 'N/A'}")
 
         async def _ar_disable(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_antiraid_state(ctx.guild.id)
@@ -1245,18 +1523,12 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
             embed.add_field(name="Whitelist", value=str(len(st["whitelist"])), inline=True)
             await ctx.reply(embed=embed)
 
-        async def _am_setup(ctx: commands.Context, *, args: str = "") -> None:
+        async def _am_setup_enable(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_automod_state(ctx.guild.id)
             st["configured"] = True
             st["enabled"] = True
             await save_automod_state(ctx.guild.id, st)
             await ctx.reply("AutoMod configured & **Enabled** ✅")
-
-        async def _am_enable(ctx: commands.Context, *, args: str = "") -> None:
-            st = await get_automod_state(ctx.guild.id)
-            st["enabled"] = True
-            await save_automod_state(ctx.guild.id, st)
-            await ctx.reply("AutoMod **Enabled** ✅")
 
         async def _am_disable(ctx: commands.Context, *, args: str = "") -> None:
             st = await get_automod_state(ctx.guild.id)
@@ -1330,8 +1602,8 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
 
         for name, cb in {
             "settings": _am_settings,
-            "setup": _am_setup,
-            "enable": _am_enable,
+            "setup": _am_setup_enable,
+            "enable": _am_setup_enable,
             "disable": _am_disable,
             "reset": _am_reset,
             "punishment": _am_punishment,
@@ -1381,11 +1653,36 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
             mode = args.strip().lower()
             if mode in {"off", "disable"}:
                 st["verification_enabled"] = False
-            else:
-                st["verification_enabled"] = True
-                st["verification_channel_id"] = _extract_first_id(args) or ctx.channel.id
+                await save_security_extras_state(ctx.guild.id, st)
+                await ctx.reply("Verification **Disabled** ❌")
+                return
+
+            ver_ch_id = _extract_first_id(args) or ctx.channel.id
+            role = discord.utils.get(ctx.guild.roles, name="Verified")
+            if not role:
+                try:
+                    role = await ctx.guild.create_role(name="Verified", reason="Verification gating role")
+                except Exception:
+                    role = None
+
+            for ch in ctx.guild.channels:
+                if ch.id == ver_ch_id:
+                    await ch.set_permissions(ctx.guild.default_role, view_channel=True, send_messages=False)
+                else:
+                    try:
+                        await ch.set_permissions(ctx.guild.default_role, view_channel=False)
+                        if role:
+                            await ch.set_permissions(role, view_channel=True)
+                    except Exception:
+                        pass
+
+            st["verification_enabled"] = True
+            st["verification_channel_id"] = ver_ch_id
+            st["verified_role_id"] = role.id if role else None
             await save_security_extras_state(ctx.guild.id, st)
-            await ctx.reply(f"Verification: **{'Enabled ✅' if st['verification_enabled'] else 'Disabled ❌'}** | Channel: <#{st['verification_channel_id']}>" if st["verification_channel_id"] else f"Verification: **{'Enabled ✅' if st['verification_enabled'] else 'Disabled ❌'}**")
+            await ctx.reply(
+                f"Verification **Enabled** ✅ | Channel: <#{ver_ch_id}> | Role: {role.mention if role else 'N/A'}"
+            )
         ver_cmd.callback = _ver_cb
 
     hp_cmd = target_bot.get_command("honeypot")
@@ -1395,7 +1692,7 @@ def attach_real_security_handlers(target_bot: commands.Bot) -> None:
             ch_id = _extract_first_id(args) or ctx.channel.id
             st["honeypot_channel_id"] = ch_id
             await save_security_extras_state(ctx.guild.id, st)
-            await ctx.reply(f"Honeypot channel set to <#{ch_id}> 🍯")
+            await ctx.reply(f"Honeypot channel set to <#{ch_id}> 🍯 (Soft-ban active on message)")
         hp_cmd.callback = _hp_cb
 
 
@@ -1756,12 +2053,15 @@ def register_100_slash_commands(target_bot: commands.Bot) -> None:
         await interaction.response.send_message(embed=embed)
 
     async def _slash_antinuke_enable(interaction: discord.Interaction) -> None:
-        if not interaction.guild_id:
+        if not interaction.guild or not interaction.guild_id:
             return
         st = await get_antinuke_state(interaction.guild_id)
         st["enabled"] = True
+        log_ch = await ensure_locked_log_channel(interaction.guild, "antinuke-logs", st.get("log_channel_id"), "Antinuke locked log channel")
+        if log_ch:
+            st["log_channel_id"] = log_ch.id
         await save_antinuke_state(interaction.guild_id, st)
-        await interaction.response.send_message("Antinuke **Enabled** ✅")
+        await interaction.response.send_message(f"Antinuke **Enabled** ✅ | Logs: {log_ch.mention if log_ch else 'N/A'}")
 
     async def _slash_antinuke_disable(interaction: discord.Interaction) -> None:
         if not interaction.guild_id:
@@ -1813,6 +2113,12 @@ def register_100_slash_commands(target_bot: commands.Bot) -> None:
                 callback=_make_generic_slash(name),
             )
         )
+
+
+@bot.command(name="whitelist", aliases=["wl"])
+@commands.has_permissions(administrator=True)
+async def whitelist_cmd(ctx: commands.Context, *, args: str = "") -> None:
+    await start_permission_whitelist_prompt(ctx, args)
 
 
 @bot.command(name="noprefix_grant")
@@ -1982,17 +2288,21 @@ async def dmall_cmd(ctx: commands.Context, *, message: str = "") -> None:
 
 
 def _normalize_command_content(text: str, prefix: str) -> str:
-    parts = text.split()
+    cleaned = re.sub(r"\s*=\s*", " ", text.strip())
+    parts = cleaned.split()
     if not parts:
-        return text
+        return cleaned
     root_name = parts[0].lower()
+    if root_name == "wl":
+        parts[0] = "whitelist"
+        root_name = "whitelist"
     root_cmd = bot.get_command(root_name)
     if isinstance(root_cmd, commands.Group) and len(parts) > 1:
         sub_cmd, remaining = _resolve_subcommand(root_cmd, parts[1:])
         if sub_cmd is not None:
             rest = " ".join(remaining)
             return f"{prefix}{root_name} {sub_cmd.name}" + (f" {rest}" if rest else "")
-    return f"{prefix}{text}"
+    return f"{prefix}{' '.join(parts)}"
 
 
 async def _dispatch_normalized_message(message: discord.Message, normalized_content: str) -> None:
@@ -2018,12 +2328,94 @@ async def _dispatch_normalized_message(message: discord.Message, normalized_cont
 
 
 @bot.event
+async def on_guild_channel_create(channel: discord.abc.GuildChannel) -> None:
+    if isinstance(channel, discord.GuildChannel) and channel.guild:
+        await enforce_antinuke_action(channel.guild, discord.AuditLogAction.channel_create, "manage_channels", f"#{channel.name}")
+
+
+@bot.event
+async def on_guild_channel_delete(channel: discord.abc.GuildChannel) -> None:
+    if isinstance(channel, discord.GuildChannel) and channel.guild:
+        await enforce_antinuke_action(channel.guild, discord.AuditLogAction.channel_delete, "manage_channels", f"#{channel.name}")
+
+
+@bot.event
+async def on_guild_role_create(role: discord.Role) -> None:
+    await enforce_antinuke_action(role.guild, discord.AuditLogAction.role_create, "manage_roles", f"@{role.name}")
+
+
+@bot.event
+async def on_guild_role_delete(role: discord.Role) -> None:
+    await enforce_antinuke_action(role.guild, discord.AuditLogAction.role_delete, "manage_roles", f"@{role.name}")
+
+
+@bot.event
+async def on_member_ban(guild: discord.Guild, user: discord.User) -> None:
+    if user.id != bot.user.id if bot.user else True:
+        await enforce_antinuke_action(guild, discord.AuditLogAction.ban, "ban_members", f"{user} (`{user.id}`)")
+
+
+@bot.event
+async def on_member_join(member: discord.Member) -> None:
+    guild = member.guild
+    # AntiBot check
+    ab_st = await get_antibot_state(guild.id)
+    if member.bot and ab_st.get("enabled") and member.id not in ab_st.get("whitelist", set()):
+        try:
+            if ab_st.get("action") == "ban":
+                await member.ban(reason="AntiBot protection")
+            else:
+                await member.kick(reason="AntiBot protection")
+        except Exception:
+            pass
+        return
+
+    # AntiRaid check
+    ar_st = await get_antiraid_state(guild.id)
+    if ar_st.get("enabled") and member.id not in ar_st.get("whitelist", set()):
+        now = datetime.now(timezone.utc)
+        joins = [t for t in bot.recent_joins.get(guild.id, []) if (now - t).total_seconds() <= ar_st.get("duration_sec", 60)]
+        joins.append(now)
+        bot.recent_joins[guild.id] = joins
+        account_age_days = (now - member.created_at).days
+        if ar_st.get("raid_mode") or len(joins) >= ar_st.get("threshold", 10) or account_age_days < ar_st.get("min_age_days", 3):
+            try:
+                if ar_st.get("action") == "ban":
+                    await member.ban(reason="AntiRaid triggered")
+                else:
+                    await member.kick(reason="AntiRaid triggered")
+            except Exception:
+                pass
+
+
+@bot.event
 async def on_message(message: discord.Message) -> None:
     if message.author.bot or not message.guild:
         return
 
     raw = message.content.strip()
     lower = raw.lower()
+
+    # 0) Honeypot check (Soft-Ban: ban + immediate unban)
+    sec_st = await get_security_extras_state(message.guild.id)
+    hp_id = sec_st.get("honeypot_channel_id")
+    if hp_id and message.channel.id == hp_id and message.author.id != BOT_OWNER_ID and message.author.id != message.guild.owner_id:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        try:
+            await message.guild.ban(message.author, reason="Honeypot soft-ban")
+            await message.guild.unban(message.author, reason="Honeypot soft-ban complete")
+        except Exception:
+            pass
+        await send_antinuke_log(
+            message.guild,
+            "🍯 Honeypot Soft-Ban",
+            f"**User:** {message.author.mention} (`{message.author.id}`)\n**Channel:** <#{hp_id}>\n**Action:** Soft-banned (ban + unban)",
+            discord.Color.orange(),
+        )
+        return
 
     # 1) Counting channel check
     if bot.pool:
@@ -2066,7 +2458,34 @@ async def on_message(message: discord.Message) -> None:
                 await message.add_reaction("✅")
                 return
 
-    # 2) Explicit prefix always works (case-insensitive :H / :h / :help + all 254 commands)
+    # 2) AutoMod live check
+    am_st = await get_automod_state(message.guild.id)
+    if am_st.get("enabled") and message.author.id != message.guild.owner_id and message.author.id != BOT_OWNER_ID:
+        member_role_ids = {r.id for r in getattr(message.author, "roles", [])}
+        if (
+            message.author.id not in am_st.get("whitelist", set())
+            and message.channel.id not in am_st.get("ignored_channels", set())
+            and not (member_role_ids & am_st.get("ignored_roles", set()))
+        ):
+            if "discord.gg/" in lower or "http://" in lower or "https://" in lower:
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                if isinstance(message.author, discord.Member):
+                    try:
+                        p = am_st.get("punishment", "timeout")
+                        if p == "ban":
+                            await message.author.ban(reason="AutoMod link filter")
+                        elif p == "kick":
+                            await message.author.kick(reason="AutoMod link filter")
+                        elif p == "timeout":
+                            await message.author.timeout(discord.utils.utcnow() + timedelta(minutes=10), reason="AutoMod link filter")
+                    except Exception:
+                        pass
+                return
+
+    # 3) Explicit prefix always works (case-insensitive :H / :h / :help + all 254 commands)
     guild_prefix = await bot.get_guild_prefix(message.guild.id)
     prefixes = [guild_prefix, f"<@{bot.user.id}> ", f"<@!{bot.user.id}> "] if bot.user else [guild_prefix]
     matched_prefix = next(
@@ -2081,7 +2500,7 @@ async def on_message(message: discord.Message) -> None:
         await _dispatch_normalized_message(message, _normalize_command_content(body, matched_prefix))
         return
 
-    # 3) Strict No-Prefix rules: ONLY owner and explicitly granted users can run NP commands
+    # 4) Strict No-Prefix rules: ONLY owner and explicitly granted users can run NP commands
     is_owner = message.author.id == BOT_OWNER_ID
     granted_np = await is_granted_no_prefix(message.guild.id, message.author.id)
 
@@ -2093,10 +2512,10 @@ async def on_message(message: discord.Message) -> None:
     if not (is_owner or granted_np):
         return
 
-    tokens = raw.split()
+    tokens = re.sub(r"\s*=\s*", " ", raw).split()
     if not tokens:
         return
-    first_token = tokens[0].lower()
+    first_token = "whitelist" if tokens[0].lower() == "wl" else tokens[0].lower()
     root_cmd = bot.get_command(first_token)
     if root_cmd is not None:
         await _dispatch_normalized_message(message, _normalize_command_content(raw, guild_prefix))
