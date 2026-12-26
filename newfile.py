@@ -3,7 +3,7 @@ import io
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import asyncpg
 import discord
@@ -191,7 +191,7 @@ TOTAL_CATALOG_COMMANDS = sum(len(cmds) for cmds in COMMAND_MODULES.values())
 
 CUSTOM_HANDLED_COMMANDS = {
     "h", "help", "ban", "kick", "mute", "unmute", "purge", "lock", "unlock",
-    "avatar", "av", "ping", "setprefix", "dm", "dmall",
+    "avatar", "av", "ping", "setprefix", "dm", "dmall", "noprefix_grant", "noprefix_revoke",
 }
 
 USAGE_HINTS: Dict[str, str] = {
@@ -299,37 +299,45 @@ class AllRounderBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         if DATABASE_URL:
-            self.pool = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=5)
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS guild_settings (
-                        guild_id BIGINT PRIMARY KEY,
-                        prefix TEXT NOT NULL DEFAULT ':'
-                    );
-                    CREATE TABLE IF NOT EXISTS no_prefix_users (
-                        guild_id BIGINT NOT NULL,
-                        user_id BIGINT NOT NULL,
-                        expires_at TIMESTAMPTZ NULL,
-                        PRIMARY KEY (guild_id, user_id)
-                    );
-                    CREATE TABLE IF NOT EXISTS counting_config (
-                        guild_id BIGINT PRIMARY KEY,
-                        channel_id BIGINT NOT NULL,
-                        enabled BOOLEAN NOT NULL DEFAULT TRUE
-                    );
-                    CREATE TABLE IF NOT EXISTS counting_entries (
-                        guild_id BIGINT NOT NULL,
-                        message_id BIGINT PRIMARY KEY,
-                        user_id BIGINT NOT NULL,
-                        value BIGINT NOT NULL,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                    );
-                    """
-                )
+            try:
+                self.pool = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=5)
+                async with self.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS guild_settings (
+                            guild_id BIGINT PRIMARY KEY,
+                            prefix TEXT NOT NULL DEFAULT ':'
+                        );
+                        CREATE TABLE IF NOT EXISTS no_prefix_users (
+                            guild_id BIGINT NOT NULL,
+                            user_id BIGINT NOT NULL,
+                            expires_at TIMESTAMPTZ NULL,
+                            PRIMARY KEY (guild_id, user_id)
+                        );
+                        CREATE TABLE IF NOT EXISTS counting_config (
+                            guild_id BIGINT PRIMARY KEY,
+                            channel_id BIGINT NOT NULL,
+                            enabled BOOLEAN NOT NULL DEFAULT TRUE
+                        );
+                        CREATE TABLE IF NOT EXISTS counting_entries (
+                            guild_id BIGINT NOT NULL,
+                            message_id BIGINT PRIMARY KEY,
+                            user_id BIGINT NOT NULL,
+                            value BIGINT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        """
+                    )
+            except Exception as exc:
+                print(f"[DB ERROR - using memory fallback] {exc}")
+                self.pool = None
+
         register_catalog_commands(self)
         register_100_slash_commands(self)
-        await self.tree.sync()
+        try:
+            await self.tree.sync()
+        except Exception as exc:
+            print(f"[SLASH SYNC ERROR] {exc}")
 
     async def on_ready(self) -> None:
         await self.change_presence(
@@ -343,6 +351,27 @@ class AllRounderBot(commands.Bot):
 
 
 bot = AllRounderBot()
+
+
+def _make_leaf_callback(module_name: str, full_name: str) -> Callable:
+    async def _leaf(ctx: commands.Context, *, args: str = "") -> None:
+        await ctx.reply(f"`{full_name}` ({module_name}) executed." + (f" Args: `{args}`" if args else ""))
+
+    return _leaf
+
+
+def _make_group_callback(target_bot: commands.Bot, group_name: str) -> Callable:
+    async def _group_callback(ctx: commands.Context, *, args: str = "") -> None:
+        if ctx.invoked_subcommand is None:
+            prefix = await target_bot.get_guild_prefix(ctx.guild.id if ctx.guild else None)
+            subs = [c.name for c in ctx.command.commands] if isinstance(ctx.command, commands.Group) else []
+            preview = ", ".join(f"`{s}`" for s in subs[:10])
+            await ctx.reply(
+                f"Incomplete command. Usage: `{prefix}{group_name} <subcommand> [args]`"
+                + (f"\nAvailable: {preview}" if preview else "")
+            )
+
+    return _group_callback
 
 
 def register_catalog_commands(target_bot: commands.Bot) -> None:
@@ -359,27 +388,15 @@ def register_catalog_commands(target_bot: commands.Bot) -> None:
                 if root in CUSTOM_HANDLED_COMMANDS or root in seen_roots or target_bot.get_command(root):
                     continue
                 seen_roots.add(root)
-
-                async def _leaf(ctx: commands.Context, *, args: str = "", _m=module_name, _c=full_name) -> None:
-                    await ctx.reply(f"`{_c}` ({_m}) executed." + (f" Args: `{args}`" if args else ""))
-
-                target_bot.add_command(commands.Command(_leaf, name=root))
+                target_bot.add_command(commands.Command(_make_leaf_callback(module_name, full_name), name=root))
             else:
                 group_name = parts[0]
                 sub_name = "_".join(parts[1:])
                 existing = target_bot.get_command(group_name)
                 if existing is None:
-                    async def _group_callback(ctx: commands.Context, *, args: str = "", _g=group_name) -> None:
-                        if ctx.invoked_subcommand is None:
-                            prefix = await target_bot.get_guild_prefix(ctx.guild.id if ctx.guild else None)
-                            subs = [c.name for c in ctx.command.commands] if isinstance(ctx.command, commands.Group) else []
-                            preview = ", ".join(f"`{s}`" for s in subs[:10])
-                            await ctx.reply(
-                                f"Incomplete command. Usage: `{prefix}{_g} <subcommand> [args]`"
-                                + (f"\nAvailable: {preview}" if preview else "")
-                            )
-
-                    group = commands.group(name=group_name, case_insensitive=True)(_group_callback)
+                    group = commands.group(name=group_name, case_insensitive=True)(
+                        _make_group_callback(target_bot, group_name)
+                    )
                     target_bot.add_command(group)
                 elif isinstance(existing, commands.Group):
                     group = existing
@@ -387,10 +404,7 @@ def register_catalog_commands(target_bot: commands.Bot) -> None:
                     continue
 
                 if group.get_command(sub_name) is None:
-                    async def _sub(ctx: commands.Context, *, args: str = "", _m=module_name, _c=full_name) -> None:
-                        await ctx.reply(f"`{_c}` ({_m}) executed." + (f" Args: `{args}`" if args else ""))
-
-                    group.add_command(commands.Command(_sub, name=sub_name))
+                    group.add_command(commands.Command(_make_leaf_callback(module_name, full_name), name=sub_name))
 
 
 async def is_granted_no_prefix(guild_id: int, user_id: int) -> bool:
@@ -473,7 +487,7 @@ def build_module_embed(
         formatted = "  ".join(f"`{guild_prefix}{c}`" for c in cmds)
         desc = f"All commands below work with your prefix **`{guild_prefix}`** (and no-prefix for authorized users):\n\n{formatted}"
     else:
-        desc = f"Use the dropdowns or **Home** button to browse active modules."
+        desc = "Use the dropdowns or **Home** button to browse active modules."
 
     embed = discord.Embed(
         title=f"📂 {module_name} Module ({len(cmds)} commands)",
@@ -552,6 +566,15 @@ async def send_help_response(ctx_or_inter) -> None:
         await ctx_or_inter.response.send_message(embed=embed, view=view, **file_kwargs)
     else:
         await ctx_or_inter.reply(embed=embed, view=view, **file_kwargs)
+
+
+def _make_generic_slash(cmd_name: str) -> Callable:
+    async def _generic_slash(interaction: discord.Interaction, args: str = "") -> None:
+        await interaction.response.send_message(
+            f"Slash command `/{cmd_name}` executed." + (f" Args: `{args}`" if args else "")
+        )
+
+    return _generic_slash
 
 
 def register_100_slash_commands(target_bot: commands.Bot) -> None:
@@ -675,21 +698,15 @@ def register_100_slash_commands(target_bot: commands.Bot) -> None:
             target_bot.tree.add_command(special_map[name])
             continue
 
-        async def _generic_slash(interaction: discord.Interaction, args: str = "", _name=name) -> None:
-            await interaction.response.send_message(
-                f"Slash command `/{_name}` executed." + (f" Args: `{args}`" if args else "")
-            )
-
         target_bot.tree.add_command(
             app_commands.Command(
                 name=name,
                 description=f"Run {name.replace('_', ' ')}",
-                callback=_generic_slash,
+                callback=_make_generic_slash(name),
             )
         )
 
 
-# Prefix-only no-prefix grant/revoke commands (intentionally NOT in slash)
 @bot.command(name="noprefix_grant")
 @commands.has_permissions(administrator=True)
 async def prefix_noprefix_grant(ctx: commands.Context, member: discord.Member, duration: str = "permanent") -> None:
@@ -824,7 +841,6 @@ async def ping_cmd(ctx: commands.Context) -> None:
     await ctx.reply(f"Pong! `{round(bot.latency * 1000)}ms`")
 
 
-# Hidden owner-only DM commands (not listed in Help Menu)
 @bot.command(name="dm", hidden=True)
 async def dm_cmd(ctx: commands.Context, member: discord.Member, *, message: str = "") -> None:
     if ctx.author.id != BOT_OWNER_ID:
