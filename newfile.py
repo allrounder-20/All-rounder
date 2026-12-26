@@ -1,5 +1,7 @@
+import asyncio
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 import asyncpg
@@ -13,6 +15,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 DEFAULT_PREFIX = os.getenv("BOT_PREFIX", ":")
+BOT_OWNER_ID = int(os.getenv("BOT_OWNER_ID", "1499433080409161769"))
 HELP_IMAGE_PATH = "assets/allrounder_help.png"
 
 MAIN_MODULES: List[Tuple[str, str]] = [
@@ -49,12 +52,11 @@ EXTRA_MODULES: List[Tuple[str, str]] = [
     ("Management", "Server extra owners and anti-betray"),
     ("Tracking", "Message and invite leaderboards"),
     ("Voice", "Voice channel moderation tools"),
-    ("Artificial Intelligence", "AI chat, image analysis and more"),
     ("Reaction Roles", "Self-assignable reaction role menus"),
     ("Counting", "Counting channel with last-delete rollback"),
 ]
 
-# Compiled non-premium command catalog (254 unique commands, excluding premium)
+# Non-premium commands (AI module and AI commands intentionally removed)
 COMMAND_MODULES: Dict[str, List[str]] = {
     "Tickets": [
         "ticket add", "ticket addcategory", "ticket addrole", "ticket claim", "ticket close",
@@ -177,9 +179,6 @@ COMMAND_MODULES: Dict[str, List[str]] = {
         "tagset set", "tagset show", "nick", "profile background", "profile card",
         "profile description", "profile reset", "profile social", "profile view",
     ],
-    "Artificial Intelligence": [
-        "ai analyse", "ai ask", "ai disable", "ai enable",
-    ],
     "Vanity Roles": [
         "vanityroles config", "vanityroles logs", "vanityroles reset", "vanityroles setup",
     ],
@@ -189,6 +188,36 @@ COMMAND_MODULES: Dict[str, List[str]] = {
 }
 
 TOTAL_NON_PREMIUM_COMMANDS = sum(len(cmds) for cmds in COMMAND_MODULES.values())
+
+
+def parse_duration(raw: str) -> Tuple[Optional[datetime], str]:
+    value = raw.strip().lower()
+    if value in {"perm", "permanent", "forever", "inf"}:
+        return None, "permanent"
+
+    match = re.fullmatch(r"(\d+)\s*([smhdw])", value)
+    if not match:
+        raise ValueError("Invalid duration. Use e.g. 12h, 7d, 30d, 2w, or permanent.")
+
+    amount = int(match.group(1))
+    unit = match.group(2)
+    delta_map = {
+        "s": timedelta(seconds=amount),
+        "m": timedelta(minutes=amount),
+        "h": timedelta(hours=amount),
+        "d": timedelta(days=amount),
+        "w": timedelta(weeks=amount),
+    }
+    expires_at = datetime.now(timezone.utc) + delta_map[unit]
+    return expires_at, f"{amount}{unit}"
+
+
+async def attachments_to_discord_files(attachments: List[discord.Attachment]) -> List[discord.File]:
+    files: List[discord.File] = []
+    for att in attachments:
+        data = await att.read()
+        files.append(discord.File(fp=__import__("io").BytesIO(data), filename=att.filename))
+    return files
 
 
 class AllRounderBot(commands.Bot):
@@ -228,6 +257,12 @@ class AllRounderBot(commands.Bot):
                         guild_id BIGINT PRIMARY KEY,
                         prefix TEXT NOT NULL DEFAULT ':'
                     );
+                    CREATE TABLE IF NOT EXISTS no_prefix_users (
+                        guild_id BIGINT NOT NULL,
+                        user_id BIGINT NOT NULL,
+                        expires_at TIMESTAMPTZ NULL,
+                        PRIMARY KEY (guild_id, user_id)
+                    );
                     CREATE TABLE IF NOT EXISTS counting_config (
                         guild_id BIGINT PRIMARY KEY,
                         channel_id BIGINT NOT NULL,
@@ -258,6 +293,29 @@ class AllRounderBot(commands.Bot):
 bot = AllRounderBot()
 
 
+async def has_active_no_prefix(guild_id: int, user_id: int) -> bool:
+    if not bot.pool:
+        return False
+    now = datetime.now(timezone.utc)
+    async with bot.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT expires_at FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
+            guild_id,
+            user_id,
+        )
+        if not row:
+            return False
+        expires_at = row["expires_at"]
+        if expires_at is not None and expires_at <= now:
+            await conn.execute(
+                "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
+                guild_id,
+                user_id,
+            )
+            return False
+        return True
+
+
 def build_help_embed(guild_prefix: str, latency_ms: int, total_cmds: int) -> discord.Embed:
     main_lines = "\n".join(f"• **{name}**" for name, _ in MAIN_MODULES)
     extra_lines = "\n".join(f"• **{name}**" for name, _ in EXTRA_MODULES)
@@ -265,7 +323,7 @@ def build_help_embed(guild_prefix: str, latency_ms: int, total_cmds: int) -> dis
     embed = discord.Embed(
         title="AllRounder Help Menu",
         description=(
-            f"**Server Prefix:** `{guild_prefix}` (No-Prefix: `H`/`h`, Prefix: `{guild_prefix}h`, Slash: `/help`)\n"
+            f"**Server Prefix:** `{guild_prefix}` (Prefix: `{guild_prefix}h`, Slash: `/help`, No-Prefix `H`/`h`: non-NP users)\n"
             f"**Latency:** `{latency_ms}ms`\n"
             f"**Total Commands:** `{total_cmds}`"
         ),
@@ -336,6 +394,51 @@ async def slash_help(interaction: discord.Interaction) -> None:
     await send_help_response(interaction)
 
 
+@bot.tree.command(name="noprefix_grant", description="Grant timed or permanent no-prefix access")
+@app_commands.describe(member="Target user", duration="e.g. 24h, 7d, 30d, or permanent")
+@app_commands.default_permissions(administrator=True)
+async def noprefix_grant(interaction: discord.Interaction, member: discord.Member, duration: str) -> None:
+    if not bot.pool:
+        await interaction.response.send_message("Database not configured.", ephemeral=True)
+        return
+    try:
+        expires_at, label = parse_duration(duration)
+    except ValueError as exc:
+        await interaction.response.send_message(str(exc), ephemeral=True)
+        return
+
+    async with bot.pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO no_prefix_users (guild_id, user_id, expires_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (guild_id, user_id)
+            DO UPDATE SET expires_at = EXCLUDED.expires_at
+            """,
+            interaction.guild_id,
+            member.id,
+            expires_at,
+        )
+    await interaction.response.send_message(
+        f"Granted no-prefix to {member.mention} for **{label}**."
+    )
+
+
+@bot.tree.command(name="noprefix_revoke", description="Revoke no-prefix access from a user")
+@app_commands.default_permissions(administrator=True)
+async def noprefix_revoke(interaction: discord.Interaction, member: discord.Member) -> None:
+    if not bot.pool:
+        await interaction.response.send_message("Database not configured.", ephemeral=True)
+        return
+    async with bot.pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
+            interaction.guild_id,
+            member.id,
+        )
+    await interaction.response.send_message(f"Revoked no-prefix from {member.mention}.")
+
+
 @bot.tree.command(name="counting_setup", description="Set the counting channel for this server")
 @app_commands.describe(channel="Channel to use for counting")
 async def counting_setup(interaction: discord.Interaction, channel: discord.TextChannel) -> None:
@@ -366,17 +469,72 @@ async def counting_reset(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("Counting reset to `0`. Next valid number is `1`.")
 
 
+@bot.command(name="ban")
+@commands.has_permissions(ban_members=True)
+async def ban_cmd(ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided") -> None:
+    await member.ban(reason=reason)
+    await ctx.reply(f"Banned {member.mention} | Reason: {reason}")
+
+
+@bot.command(name="kick")
+@commands.has_permissions(kick_members=True)
+async def kick_cmd(ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided") -> None:
+    await member.kick(reason=reason)
+    await ctx.reply(f"Kicked {member.mention} | Reason: {reason}")
+
+
+@bot.command(name="avatar", aliases=["av"])
+async def avatar_cmd(ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    target = member or ctx.author
+    embed = discord.Embed(title=f"{target.display_name}'s Avatar", color=discord.Color.blurple())
+    embed.set_image(url=target.display_avatar.url)
+    await ctx.reply(embed=embed)
+
+
+@bot.command(name="ping")
+async def ping_cmd(ctx: commands.Context) -> None:
+    await ctx.reply(f"Pong! `{round(bot.latency * 1000)}ms`")
+
+
+# Hidden owner-only DM commands (not listed in Help Menu)
+@bot.command(name="dm", hidden=True)
+async def dm_cmd(ctx: commands.Context, member: discord.Member, *, message: str = "") -> None:
+    if ctx.author.id != BOT_OWNER_ID:
+        return
+    files = await attachments_to_discord_files(ctx.message.attachments)
+    try:
+        await member.send(content=message or None, files=files or None)
+        await ctx.reply(f"DM sent to {member.mention}.", delete_after=10)
+    except discord.Forbidden:
+        await ctx.reply(f"Cannot DM {member.mention} (DMs closed).", delete_after=10)
+
+
+@bot.command(name="dmall", hidden=True)
+async def dmall_cmd(ctx: commands.Context, *, message: str = "") -> None:
+    if ctx.author.id != BOT_OWNER_ID or not ctx.guild:
+        return
+    sent = 0
+    failed = 0
+    status_msg = await ctx.reply("Starting DM broadcast...")
+    for member in ctx.guild.members:
+        if member.bot:
+            continue
+        files = await attachments_to_discord_files(ctx.message.attachments)
+        try:
+            await member.send(content=message or None, files=files or None)
+            sent += 1
+        except discord.Forbidden:
+            failed += 1
+        await asyncio.sleep(0.6)
+    await status_msg.edit(content=f"Broadcast finished. Sent: `{sent}`, Failed: `{failed}`.")
+
+
 @bot.event
 async def on_message(message: discord.Message) -> None:
     if message.author.bot or not message.guild:
         return
 
     content = message.content.strip()
-
-    # Case-insensitive no-prefix help ("H" or "h")
-    if re.fullmatch(r"h", content, flags=re.IGNORECASE):
-        await send_help_response(message)
-        return
 
     # Counting channel validation and consecutive-user protection
     if bot.pool:
@@ -423,6 +581,28 @@ async def on_message(message: discord.Message) -> None:
                 )
                 await message.add_reaction("✅")
                 return
+
+    is_np = await has_active_no_prefix(message.guild.id, message.author.id)
+
+    # Case-insensitive no-prefix help ("H" or "h"): blocked for users who have no-prefix
+    if re.fullmatch(r"h", content, flags=re.IGNORECASE):
+        if not is_np:
+            await send_help_response(message)
+        return
+
+    # Allow active no-prefix users to invoke commands without ":" prefix
+    prefixes = await bot.get_prefix(message)
+    starts_with_prefix = any(
+        isinstance(p, str) and p and content.startswith(p)
+        for p in prefixes
+    )
+    if is_np and not starts_with_prefix:
+        first_token = content.split()[0].lower() if content else ""
+        if bot.get_command(first_token):
+            prefixed_msg = message
+            prefixed_msg.content = f"{DEFAULT_PREFIX}{content}"
+            await bot.process_commands(prefixed_msg)
+            return
 
     await bot.process_commands(message)
 
