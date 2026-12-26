@@ -365,7 +365,9 @@ def _make_group_callback(target_bot: commands.Bot, group_name: str) -> Callable:
         if ctx.invoked_subcommand is not None:
             return
         if isinstance(ctx.command, commands.Group):
-            rest_tokens = (ctx.view.rest or "").strip().split()
+            view = ctx.view
+            tail = view.buffer[view.index:].strip() if view else ""
+            rest_tokens = tail.split()
             if rest_tokens:
                 sub = ctx.command.get_command(rest_tokens[0].lower())
                 if sub is not None:
@@ -883,6 +885,20 @@ async def dmall_cmd(ctx: commands.Context, *, message: str = "") -> None:
     await status_msg.edit(content=f"Broadcast finished. Sent: `{sent}`, Failed: `{failed}`.")
 
 
+def _normalize_command_content(text: str, prefix: str) -> str:
+    parts = text.split()
+    if not parts:
+        return text
+    root_name = parts[0].lower()
+    root_cmd = bot.get_command(root_name)
+    if isinstance(root_cmd, commands.Group) and len(parts) > 1:
+        sub_name = parts[1].lower()
+        if root_cmd.get_command(sub_name) is not None:
+            rest = " ".join(parts[2:])
+            return f"{prefix}{root_name} {sub_name}" + (f" {rest}" if rest else "")
+    return f"{prefix}{text}"
+
+
 @bot.event
 async def on_message(message: discord.Message) -> None:
     if message.author.bot or not message.guild:
@@ -940,10 +956,11 @@ async def on_message(message: discord.Message) -> None:
         None,
     )
     if matched_prefix is not None:
-        after = raw[len(matched_prefix):].strip().lower()
-        if after in {"h", "help"}:
+        body = raw[len(matched_prefix):].strip()
+        if body.lower() in {"h", "help"}:
             await send_help_response(message)
             return
+        message.content = _normalize_command_content(body, matched_prefix)
         await bot.process_commands(message)
         return
 
@@ -959,20 +976,13 @@ async def on_message(message: discord.Message) -> None:
     if not (is_owner or granted_np):
         return
 
-        tokens = raw.split()
+    tokens = raw.split()
     if not tokens:
         return
     first_token = tokens[0].lower()
     root_cmd = bot.get_command(first_token)
-    if isinstance(root_cmd, commands.Group) and len(tokens) > 1:
-        sub_name = tokens[1].lower()
-        if root_cmd.get_command(sub_name) is not None:
-            rest = " ".join(tokens[2:])
-            message.content = f"{guild_prefix}{first_token} {sub_name}" + (f" {rest}" if rest else "")
-            await bot.process_commands(message)
-            return
     if root_cmd is not None:
-        message.content = f"{guild_prefix}{raw}"
+        message.content = _normalize_command_content(raw, guild_prefix)
         await bot.process_commands(message)
 
 
