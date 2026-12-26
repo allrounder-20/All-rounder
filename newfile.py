@@ -360,6 +360,18 @@ def _make_leaf_callback(module_name: str, full_name: str) -> Callable:
     return _leaf
 
 
+def _resolve_subcommand(group: commands.Group, tokens: List[str]) -> Tuple[Optional[commands.Command], List[str]]:
+    if not tokens:
+        return None, []
+    # Match multi-word subcommands joined with '_' first, then single token
+    for end in range(len(tokens), 0, -1):
+        candidate = "_".join(t.lower() for t in tokens[:end])
+        sub = group.get_command(candidate)
+        if sub is not None:
+            return sub, tokens[end:]
+    return None, tokens
+
+
 def _make_group_callback(target_bot: commands.Bot, group_name: str) -> Callable:
     async def _group_callback(ctx: commands.Context, *, args: str = "") -> None:
         if ctx.invoked_subcommand is not None:
@@ -367,13 +379,13 @@ def _make_group_callback(target_bot: commands.Bot, group_name: str) -> Callable:
         if isinstance(ctx.command, commands.Group):
             view = ctx.view
             tail = view.buffer[view.index:].strip() if view else ""
-            rest_tokens = tail.split()
-            if rest_tokens:
-                sub = ctx.command.get_command(rest_tokens[0].lower())
-                if sub is not None:
-                    sub_args = " ".join(rest_tokens[1:])
-                    await ctx.invoke(sub, args=sub_args)
-                    return
+            rest_tokens = tail.split() if tail else (args.split() if args else [])
+            sub, remaining = _resolve_subcommand(ctx.command, rest_tokens)
+            if sub is not None:
+                sub_args = " ".join(remaining)
+                ctx.invoked_subcommand = sub
+                await sub(ctx, args=sub_args)
+                return
 
             prefix = await target_bot.get_guild_prefix(ctx.guild.id if ctx.guild else None)
             subs = [c.name for c in ctx.command.commands]
@@ -387,7 +399,6 @@ def _make_group_callback(target_bot: commands.Bot, group_name: str) -> Callable:
 
 
 def register_catalog_commands(target_bot: commands.Bot) -> None:
-    """Register every command in COMMAND_MODULES as real prefix/NP commands/subcommands."""
     seen_roots: set[str] = set()
     for module_name, cmd_list in COMMAND_MODULES.items():
         for full_name in cmd_list:
@@ -590,7 +601,6 @@ def _make_generic_slash(cmd_name: str) -> Callable:
 
 
 def register_100_slash_commands(target_bot: commands.Bot) -> None:
-    """Register strictly 100 slash commands (no-prefix grant/revoke excluded from slash)."""
     existing_names = {cmd.name for cmd in target_bot.tree.get_commands()}
 
     async def _slash_help(interaction: discord.Interaction) -> None:
@@ -892,11 +902,33 @@ def _normalize_command_content(text: str, prefix: str) -> str:
     root_name = parts[0].lower()
     root_cmd = bot.get_command(root_name)
     if isinstance(root_cmd, commands.Group) and len(parts) > 1:
-        sub_name = parts[1].lower()
-        if root_cmd.get_command(sub_name) is not None:
-            rest = " ".join(parts[2:])
-            return f"{prefix}{root_name} {sub_name}" + (f" {rest}" if rest else "")
+        sub_cmd, remaining = _resolve_subcommand(root_cmd, parts[1:])
+        if sub_cmd is not None:
+            rest = " ".join(remaining)
+            return f"{prefix}{root_name} {sub_cmd.name}" + (f" {rest}" if rest else "")
     return f"{prefix}{text}"
+
+
+async def _dispatch_normalized_message(message: discord.Message, normalized_content: str) -> None:
+    message.content = normalized_content
+    ctx = await bot.get_context(message)
+    if ctx.command is None:
+        return
+
+    if isinstance(ctx.command, commands.Group):
+        tokens = normalized_content.split()
+        group_idx = next(
+            (i for i, tok in enumerate(tokens) if tok.lower().lstrip(":") == ctx.command.name.lower()),
+            -1,
+        )
+        if group_idx != -1 and group_idx + 1 < len(tokens):
+            sub_cmd, remaining = _resolve_subcommand(ctx.command, tokens[group_idx + 1:])
+            if sub_cmd is not None:
+                ctx.invoked_subcommand = sub_cmd
+                await sub_cmd(ctx, args=" ".join(remaining))
+                return
+
+    await bot.invoke(ctx)
 
 
 @bot.event
@@ -960,8 +992,7 @@ async def on_message(message: discord.Message) -> None:
         if body.lower() in {"h", "help"}:
             await send_help_response(message)
             return
-        message.content = _normalize_command_content(body, matched_prefix)
-        await bot.process_commands(message)
+        await _dispatch_normalized_message(message, _normalize_command_content(body, matched_prefix))
         return
 
     # 3) Strict No-Prefix rules: ONLY owner and explicitly granted users can run NP commands
@@ -982,8 +1013,7 @@ async def on_message(message: discord.Message) -> None:
     first_token = tokens[0].lower()
     root_cmd = bot.get_command(first_token)
     if root_cmd is not None:
-        message.content = _normalize_command_content(raw, guild_prefix)
-        await bot.process_commands(message)
+        await _dispatch_normalized_message(message, _normalize_command_content(raw, guild_prefix))
 
 
 @bot.event
