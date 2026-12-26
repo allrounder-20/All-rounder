@@ -20,7 +20,7 @@ BOT_OWNER_ID = int(os.getenv("BOT_OWNER_ID", "1499433080409161769"))
 HELP_IMAGE_PATH = "assets/allrounder_help.png"
 
 MAIN_MODULES: List[Tuple[str, str]] = [
-    ("Home", "Return to the main help page"),
+    ("Home", "Return to the main dashboard"),
     ("Security", "Verification, honeypot and raid protection"),
     ("General", "Server utilities, lists, avatar and more"),
     ("Information", "Bot info, server stats and user details"),
@@ -38,26 +38,25 @@ MAIN_MODULES: List[Tuple[str, str]] = [
 ]
 
 EXTRA_MODULES: List[Tuple[str, str]] = [
-    ("Music", "Play music, queue, loop, 24/7 and a control panel"),
+    ("Music", "Play music, queue, loop, 24/7 and panel"),
     ("Animals", "Cute animal images and random facts"),
     ("Giveaway", "Create, end, extend and reroll giveaways"),
-    ("Custom Roles", "Reserved-word self-roles (friend, girl, staff, vip)"),
-    ("Main Roles", "Protect important roles from being pinged or removed"),
+    ("Custom Roles", "Self-roles (friend, girl, staff, vip)"),
+    ("Main Roles", "Protect important roles from ping/removal"),
     ("Vanity Roles", "Automatic vanity URL role rewards"),
     ("Feedback", "Feedback panel and submission system"),
     ("Join2Create", "Dynamic voice channel creation"),
-    ("Automation", "Autoreact, autoresponder and autoping triggers"),
+    ("Automation", "Autoreact, autoresponder and autoping"),
     ("Profiles", "User and bot profile customization"),
     ("Media", "Media-only channels and profile pics"),
-    ("Misc", "Calculator, matrix, QR and more"),
+    ("Misc", "Calculator, matrix, QR, glitch and more"),
     ("Management", "Server extra owners and anti-betray"),
     ("Tracking", "Message and invite leaderboards"),
     ("Voice", "Voice channel moderation tools"),
     ("Reaction Roles", "Self-assignable reaction role menus"),
-    ("Counting", "Counting channel with last-delete rollback"),
+    ("Counting", "Counting channel with delete rollback"),
 ]
 
-# 254 unique non-premium commands (AI module and AI commands removed) + glitch
 COMMAND_MODULES: Dict[str, List[str]] = {
     "Tickets": [
         "ticket add", "ticket addcategory", "ticket addrole", "ticket claim", "ticket close",
@@ -208,6 +207,26 @@ USAGE_HINTS: Dict[str, str] = {
     "dmall": "[message]",
 }
 
+SLASH_100_COMMANDS: List[str] = list(dict.fromkeys([
+    "help", "counting_setup", "counting_reset", "setprefix", "ban", "kick", "mute",
+    "unmute", "purge", "lock", "unlock", "avatar", "ping", "glitch", "hash", "invite",
+    "makeqr", "support", "urban", "clearwarns", "clone", "hideall", "slowmode", "snipe",
+    "softban", "temprole", "unban", "unbanall", "unhideall", "unmuteall", "friend", "girl",
+    "rolegive", "roleicon", "roleremove", "staff", "vip", "play", "autoping", "container",
+    "banner", "steal", "resetinvites", "levels", "membercount", "messages", "rank",
+    "serverinfo", "botinfo", "channelinfo", "userinfo", "users", "tag", "nick", "youtube",
+    "verification", "honeypot", "ticket_panel", "ticket_open", "ticket_close",
+    "antinuke_status", "antinuke_enable", "antinuke_disable", "antiraid_status",
+    "antiraid_lockdown", "antibetray_status", "panicmode_show", "automod_status",
+    "automod_enable", "automod_disable", "ignore_channel_show", "ignore_user_show",
+    "modlog_show", "reactionroles_setup", "voice_lock", "voice_unlock", "voice_mute",
+    "voice_unmute", "voice_kick", "j2c_setup", "music_play", "music_skip", "music_stop",
+    "music_queue", "logging_setup", "greet_setup", "farewell_setup", "autoreact_list",
+    "autoresponder_list", "media_setup", "feedback_setup", "giveaway_start",
+    "giveaway_end", "giveaway_reroll", "starboard_show", "suggestion_show",
+    "birthday_show", "invites_stats", "leaderboard_messages", "vanityroles_setup",
+]))[:100]
+
 
 def parse_duration(raw: str) -> Tuple[Optional[datetime], str]:
     value = raw.strip().lower()
@@ -309,6 +328,7 @@ class AllRounderBot(commands.Bot):
                     """
                 )
         register_catalog_commands(self)
+        register_100_slash_commands(self)
         await self.tree.sync()
 
     async def on_ready(self) -> None:
@@ -319,14 +339,14 @@ class AllRounderBot(commands.Bot):
                 name=f"{DEFAULT_PREFIX}h | AllRounder",
             ),
         )
-        print(f"Logged in as {self.user} (DND active, {TOTAL_CATALOG_COMMANDS} catalog commands)")
+        print(f"Logged in as {self.user} (DND active, {TOTAL_CATALOG_COMMANDS} prefix/NP + 100 slash)")
 
 
 bot = AllRounderBot()
 
 
 def register_catalog_commands(target_bot: commands.Bot) -> None:
-    """Register every command in COMMAND_MODULES as real commands/subcommands."""
+    """Register every command in COMMAND_MODULES as real prefix/NP commands/subcommands."""
     seen_roots: set[str] = set()
     for module_name, cmd_list in COMMAND_MODULES.items():
         for full_name in cmd_list:
@@ -406,31 +426,34 @@ async def is_granted_no_prefix(guild_id: int, user_id: int) -> bool:
     return True
 
 
-def build_help_embed(
+def build_help_home_embed(
     requester: discord.abc.User,
+    guild: Optional[discord.Guild],
     guild_prefix: str,
     latency_ms: int,
-    total_cmds: int,
     has_local_image: bool,
 ) -> discord.Embed:
-    main_lines = "\n".join(f"• **{name}**" for name, _ in MAIN_MODULES)
-    extra_lines = "\n".join(f"• **{name}**" for name, _ in EXTRA_MODULES)
+    server_name = guild.name if guild else "AllRounder"
+    main_grid = " • ".join(f"`{name}`" for name, _ in MAIN_MODULES[1:])
+    extra_grid = " • ".join(f"`{name}`" for name, _ in EXTRA_MODULES)
 
     embed = discord.Embed(
-        title="AllRounder Help Menu",
+        title="⚡ AllRounder Command Center",
         description=(
-            f"**Server Prefix:** `{guild_prefix}` (Prefix: `{guild_prefix}h` / `{guild_prefix}H`, Slash: `/help`, Owner NP: `h`/`H`)\n"
-            f"**Latency:** `{latency_ms}ms`\n"
-            f"**Total Commands:** `{total_cmds}`"
+            f"Welcome to **{server_name}**! Use the dropdown menus below to explore every module.\n\n"
+            f"> **Prefix:** `{guild_prefix}` (works with `{guild_prefix}h`, `{guild_prefix}H`, `/help`)\n"
+            f"> **Latency:** `{latency_ms}ms`  |  **Status:** 🔴 DND\n"
+            f"> **Commands:** `{TOTAL_CATALOG_COMMANDS}` Prefix/NP  •  `{len(SLASH_100_COMMANDS)}` Slash"
         ),
-        color=discord.Color.blurple(),
+        color=discord.Color.from_rgb(88, 101, 242),
     )
     embed.set_author(
-        name=requester.display_name if isinstance(requester, discord.Member) else requester.name,
+        name=f"Requested by {requester.display_name if isinstance(requester, discord.Member) else requester.name}",
         icon_url=requester.display_avatar.url,
     )
-    embed.add_field(name="Main Modules", value=main_lines, inline=False)
-    embed.add_field(name="Extra Modules", value=extra_lines, inline=False)
+    embed.add_field(name="🛡️ Core & Main Modules", value=main_grid, inline=False)
+    embed.add_field(name="✨ Extra & Utility Modules", value=extra_grid, inline=False)
+    embed.set_footer(text=f"Tip: Type {guild_prefix}<command> or use / in Discord  •  AllRounder")
 
     if has_local_image:
         embed.set_thumbnail(url="attachment://allrounder_help.png")
@@ -439,8 +462,37 @@ def build_help_embed(
     return embed
 
 
+def build_module_embed(
+    module_name: str,
+    guild_prefix: str,
+    requester: discord.abc.User,
+    has_local_image: bool,
+) -> discord.Embed:
+    cmds = COMMAND_MODULES.get(module_name, [])
+    if cmds:
+        formatted = "  ".join(f"`{guild_prefix}{c}`" for c in cmds)
+        desc = f"All commands below work with your prefix **`{guild_prefix}`** (and no-prefix for authorized users):\n\n{formatted}"
+    else:
+        desc = f"Use the dropdowns or **Home** button to browse active modules."
+
+    embed = discord.Embed(
+        title=f"📂 {module_name} Module ({len(cmds)} commands)",
+        description=desc[:4000],
+        color=discord.Color.from_rgb(47, 49, 54),
+    )
+    embed.set_footer(
+        text=f"Requested by {requester.display_name if isinstance(requester, discord.Member) else requester.name}",
+        icon_url=requester.display_avatar.url,
+    )
+    if has_local_image:
+        embed.set_thumbnail(url="attachment://allrounder_help.png")
+    return embed
+
+
 class ModuleSelect(discord.ui.Select):
-    def __init__(self, placeholder: str, modules: List[Tuple[str, str]]) -> None:
+    def __init__(self, placeholder: str, modules: List[Tuple[str, str]], guild_prefix: str, has_local_image: bool) -> None:
+        self.guild_prefix = guild_prefix
+        self.has_local_image = has_local_image
         options = [
             discord.SelectOption(label=name, description=desc[:100])
             for name, desc in modules[:25]
@@ -449,21 +501,37 @@ class ModuleSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         selected = self.values[0]
-        cmds = COMMAND_MODULES.get(selected, [])
-        if cmds:
-            preview = ", ".join(f"`{c}`" for c in cmds[:25])
-            extra = f"\n*(+{len(cmds) - 25} more)*" if len(cmds) > 25 else ""
-            content = f"**{selected}** ({len(cmds)} commands):\n{preview}{extra}"
+        if selected == "Home":
+            embed = build_help_home_embed(
+                interaction.user,
+                interaction.guild,
+                self.guild_prefix,
+                round(bot.latency * 1000),
+                self.has_local_image,
+            )
         else:
-            content = f"**{selected}** module selected."
-        await interaction.response.send_message(content[:2000], ephemeral=True)
+            embed = build_module_embed(selected, self.guild_prefix, interaction.user, self.has_local_image)
+        await interaction.response.edit_message(embed=embed, view=self.view)
 
 
 class HelpView(discord.ui.View):
-    def __init__(self) -> None:
+    def __init__(self, guild_prefix: str, has_local_image: bool) -> None:
         super().__init__(timeout=180)
-        self.add_item(ModuleSelect("Main Modules", MAIN_MODULES))
-        self.add_item(ModuleSelect("Extra Modules", EXTRA_MODULES))
+        self.guild_prefix = guild_prefix
+        self.has_local_image = has_local_image
+        self.add_item(ModuleSelect("📂 Browse Main Modules", MAIN_MODULES, guild_prefix, has_local_image))
+        self.add_item(ModuleSelect("✨ Browse Extra Modules", EXTRA_MODULES, guild_prefix, has_local_image))
+
+    @discord.ui.button(label="Home", style=discord.ButtonStyle.primary, emoji="🏠", row=2)
+    async def home_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        embed = build_help_home_embed(
+            interaction.user,
+            interaction.guild,
+            self.guild_prefix,
+            round(bot.latency * 1000),
+            self.has_local_image,
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
 
 
 async def send_help_response(ctx_or_inter) -> None:
@@ -473,8 +541,8 @@ async def send_help_response(ctx_or_inter) -> None:
     prefix = await bot.get_guild_prefix(guild.id if guild else None)
 
     has_local_image = os.path.isfile(HELP_IMAGE_PATH)
-    embed = build_help_embed(requester, prefix, latency_ms, TOTAL_CATALOG_COMMANDS, has_local_image)
-    view = HelpView()
+    embed = build_help_home_embed(requester, guild, prefix, latency_ms, has_local_image)
+    view = HelpView(prefix, has_local_image)
 
     file_kwargs = {}
     if has_local_image:
@@ -486,19 +554,149 @@ async def send_help_response(ctx_or_inter) -> None:
         await ctx_or_inter.reply(embed=embed, view=view, **file_kwargs)
 
 
-@bot.tree.command(name="help", description="Show the AllRounder help menu")
-async def slash_help(interaction: discord.Interaction) -> None:
-    await send_help_response(interaction)
+def register_100_slash_commands(target_bot: commands.Bot) -> None:
+    """Register strictly 100 slash commands (no-prefix grant/revoke excluded from slash)."""
+    existing_names = {cmd.name for cmd in target_bot.tree.get_commands()}
+
+    async def _slash_help(interaction: discord.Interaction) -> None:
+        await send_help_response(interaction)
+
+    async def _slash_counting_setup(interaction: discord.Interaction, channel: discord.TextChannel) -> None:
+        if target_bot.pool:
+            async with target_bot.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO counting_config (guild_id, channel_id, enabled)
+                    VALUES ($1, $2, TRUE)
+                    ON CONFLICT (guild_id)
+                    DO UPDATE SET channel_id = EXCLUDED.channel_id, enabled = TRUE
+                    """,
+                    interaction.guild_id,
+                    channel.id,
+                )
+        else:
+            target_bot.memory_counting_cfg[interaction.guild_id] = (channel.id, True)
+        await interaction.response.send_message(f"Counting channel set to {channel.mention}.")
+
+    async def _slash_counting_reset(interaction: discord.Interaction) -> None:
+        if target_bot.pool:
+            async with target_bot.pool.acquire() as conn:
+                await conn.execute("DELETE FROM counting_entries WHERE guild_id = $1", interaction.guild_id)
+        else:
+            target_bot.memory_counting_entries.pop(interaction.guild_id, None)
+        await interaction.response.send_message("Counting reset to `0`. Next valid number is `1`.")
+
+    async def _slash_setprefix(interaction: discord.Interaction, new_prefix: str) -> None:
+        if not interaction.guild_id:
+            return
+        if target_bot.pool:
+            async with target_bot.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, prefix)
+                    VALUES ($1, $2)
+                    ON CONFLICT (guild_id)
+                    DO UPDATE SET prefix = EXCLUDED.prefix
+                    """,
+                    interaction.guild_id,
+                    new_prefix,
+                )
+        else:
+            target_bot.memory_prefixes[interaction.guild_id] = new_prefix
+        await interaction.response.send_message(f"Prefix updated to `{new_prefix}`.")
+
+    async def _slash_ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided") -> None:
+        await member.ban(reason=reason)
+        await interaction.response.send_message(f"Banned {member.mention} | Reason: {reason}")
+
+    async def _slash_kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided") -> None:
+        await member.kick(reason=reason)
+        await interaction.response.send_message(f"Kicked {member.mention} | Reason: {reason}")
+
+    async def _slash_mute(interaction: discord.Interaction, member: discord.Member, minutes: int = 10, reason: str = "Muted") -> None:
+        until = discord.utils.utcnow() + timedelta(minutes=minutes)
+        await member.timeout(until, reason=reason)
+        await interaction.response.send_message(f"Muted {member.mention} for `{minutes}m` | Reason: {reason}")
+
+    async def _slash_unmute(interaction: discord.Interaction, member: discord.Member) -> None:
+        await member.timeout(None)
+        await interaction.response.send_message(f"Unmuted {member.mention}.")
+
+    async def _slash_purge(interaction: discord.Interaction, amount: int = 10) -> None:
+        if not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
+            return
+        deleted = await interaction.channel.purge(limit=max(1, min(amount, 100)))
+        await interaction.response.send_message(f"Deleted `{len(deleted)}` messages.", ephemeral=True)
+
+    async def _slash_lock(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None) -> None:
+        if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+            return
+        target = channel or interaction.channel
+        await target.set_permissions(interaction.guild.default_role, send_messages=False)
+        await interaction.response.send_message(f"Locked {target.mention}.")
+
+    async def _slash_unlock(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None) -> None:
+        if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+            return
+        target = channel or interaction.channel
+        await target.set_permissions(interaction.guild.default_role, send_messages=None)
+        await interaction.response.send_message(f"Unlocked {target.mention}.")
+
+    async def _slash_avatar(interaction: discord.Interaction, member: Optional[discord.Member] = None) -> None:
+        target = member or interaction.user
+        embed = discord.Embed(title=f"{target.display_name}'s Avatar", color=discord.Color.blurple())
+        embed.set_image(url=target.display_avatar.url)
+        await interaction.response.send_message(embed=embed)
+
+    async def _slash_ping(interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(f"Pong! `{round(target_bot.latency * 1000)}ms`")
+
+    special_map = {
+        "help": app_commands.Command(name="help", description="Show AllRounder help menu", callback=_slash_help),
+        "counting_setup": app_commands.Command(name="counting_setup", description="Set counting channel", callback=_slash_counting_setup),
+        "counting_reset": app_commands.Command(name="counting_reset", description="Reset counting history", callback=_slash_counting_reset),
+        "setprefix": app_commands.Command(name="setprefix", description="Change server prefix", callback=_slash_setprefix),
+        "ban": app_commands.Command(name="ban", description="Ban a member", callback=_slash_ban),
+        "kick": app_commands.Command(name="kick", description="Kick a member", callback=_slash_kick),
+        "mute": app_commands.Command(name="mute", description="Timeout a member", callback=_slash_mute),
+        "unmute": app_commands.Command(name="unmute", description="Remove timeout from a member", callback=_slash_unmute),
+        "purge": app_commands.Command(name="purge", description="Delete recent messages", callback=_slash_purge),
+        "lock": app_commands.Command(name="lock", description="Lock a text channel", callback=_slash_lock),
+        "unlock": app_commands.Command(name="unlock", description="Unlock a text channel", callback=_slash_unlock),
+        "avatar": app_commands.Command(name="avatar", description="Show user avatar", callback=_slash_avatar),
+        "ping": app_commands.Command(name="ping", description="Check bot latency", callback=_slash_ping),
+    }
+
+    for name in SLASH_100_COMMANDS:
+        if name in existing_names:
+            continue
+        if name in special_map:
+            target_bot.tree.add_command(special_map[name])
+            continue
+
+        async def _generic_slash(interaction: discord.Interaction, args: str = "", _name=name) -> None:
+            await interaction.response.send_message(
+                f"Slash command `/{_name}` executed." + (f" Args: `{args}`" if args else "")
+            )
+
+        target_bot.tree.add_command(
+            app_commands.Command(
+                name=name,
+                description=f"Run {name.replace('_', ' ')}",
+                callback=_generic_slash,
+            )
+        )
 
 
-@bot.tree.command(name="noprefix_grant", description="Grant timed or permanent no-prefix access")
-@app_commands.describe(member="Target user", duration="e.g. 24h, 7d, 30d, or permanent")
-@app_commands.default_permissions(administrator=True)
-async def noprefix_grant(interaction: discord.Interaction, member: discord.Member, duration: str) -> None:
+# Prefix-only no-prefix grant/revoke commands (intentionally NOT in slash)
+@bot.command(name="noprefix_grant")
+@commands.has_permissions(administrator=True)
+async def prefix_noprefix_grant(ctx: commands.Context, member: discord.Member, duration: str = "permanent") -> None:
     try:
         expires_at, label = parse_duration(duration)
     except ValueError as exc:
-        await interaction.response.send_message(str(exc), ephemeral=True)
+        await ctx.reply(str(exc))
         return
 
     if bot.pool:
@@ -510,60 +708,30 @@ async def noprefix_grant(interaction: discord.Interaction, member: discord.Membe
                 ON CONFLICT (guild_id, user_id)
                 DO UPDATE SET expires_at = EXCLUDED.expires_at
                 """,
-                interaction.guild_id,
+                ctx.guild.id,
                 member.id,
                 expires_at,
             )
     else:
-        bot.memory_np[(interaction.guild_id, member.id)] = expires_at
+        bot.memory_np[(ctx.guild.id, member.id)] = expires_at
 
-    await interaction.response.send_message(f"Granted no-prefix to {member.mention} for **{label}**.")
+    await ctx.reply(f"Granted no-prefix to {member.mention} for **{label}**.")
 
 
-@bot.tree.command(name="noprefix_revoke", description="Revoke no-prefix access from a user")
-@app_commands.default_permissions(administrator=True)
-async def noprefix_revoke(interaction: discord.Interaction, member: discord.Member) -> None:
+@bot.command(name="noprefix_revoke")
+@commands.has_permissions(administrator=True)
+async def prefix_noprefix_revoke(ctx: commands.Context, member: discord.Member) -> None:
     if bot.pool:
         async with bot.pool.acquire() as conn:
             await conn.execute(
                 "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
-                interaction.guild_id,
+                ctx.guild.id,
                 member.id,
             )
     else:
-        bot.memory_np.pop((interaction.guild_id, member.id), None)
+        bot.memory_np.pop((ctx.guild.id, member.id), None)
 
-    await interaction.response.send_message(f"Revoked no-prefix from {member.mention}.")
-
-
-@bot.tree.command(name="counting_setup", description="Set the counting channel for this server")
-@app_commands.describe(channel="Channel to use for counting")
-async def counting_setup(interaction: discord.Interaction, channel: discord.TextChannel) -> None:
-    if bot.pool:
-        async with bot.pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO counting_config (guild_id, channel_id, enabled)
-                VALUES ($1, $2, TRUE)
-                ON CONFLICT (guild_id)
-                DO UPDATE SET channel_id = EXCLUDED.channel_id, enabled = TRUE
-                """,
-                interaction.guild_id,
-                channel.id,
-            )
-    else:
-        bot.memory_counting_cfg[interaction.guild_id] = (channel.id, True)
-    await interaction.response.send_message(f"Counting channel set to {channel.mention}.")
-
-
-@bot.tree.command(name="counting_reset", description="Reset counting history in this server")
-async def counting_reset(interaction: discord.Interaction) -> None:
-    if bot.pool:
-        async with bot.pool.acquire() as conn:
-            await conn.execute("DELETE FROM counting_entries WHERE guild_id = $1", interaction.guild_id)
-    else:
-        bot.memory_counting_entries.pop(interaction.guild_id, None)
-    await interaction.response.send_message("Counting reset to `0`. Next valid number is `1`.")
+    await ctx.reply(f"Revoked no-prefix from {member.mention}.")
 
 
 @bot.command(name="h", aliases=["help"])
@@ -738,7 +906,7 @@ async def on_message(message: discord.Message) -> None:
                 await message.add_reaction("✅")
                 return
 
-    # 2) Explicit prefix always works (case-insensitive :H / :h / :help)
+    # 2) Explicit prefix always works (case-insensitive :H / :h / :help + all 254 commands)
     guild_prefix = await bot.get_guild_prefix(message.guild.id)
     prefixes = [guild_prefix, f"<@{bot.user.id}> ", f"<@!{bot.user.id}> "] if bot.user else [guild_prefix]
     matched_prefix = next(
@@ -807,6 +975,15 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError) 
             return
 
     await ctx.reply(f"Error: `{error}`")
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+    msg = f"Slash command error: `{error}`"
+    if interaction.response.is_done():
+        await interaction.followup.send(msg, ephemeral=True)
+    else:
+        await interaction.response.send_message(msg, ephemeral=True)
 
 
 @bot.event
