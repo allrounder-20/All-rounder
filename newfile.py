@@ -362,9 +362,19 @@ def _make_leaf_callback(module_name: str, full_name: str) -> Callable:
 
 def _make_group_callback(target_bot: commands.Bot, group_name: str) -> Callable:
     async def _group_callback(ctx: commands.Context, *, args: str = "") -> None:
-        if ctx.invoked_subcommand is None:
+        if ctx.invoked_subcommand is not None:
+            return
+        if isinstance(ctx.command, commands.Group):
+            rest_tokens = (ctx.view.rest or "").strip().split()
+            if rest_tokens:
+                sub = ctx.command.get_command(rest_tokens[0].lower())
+                if sub is not None:
+                    sub_args = " ".join(rest_tokens[1:])
+                    await ctx.invoke(sub, args=sub_args)
+                    return
+
             prefix = await target_bot.get_guild_prefix(ctx.guild.id if ctx.guild else None)
-            subs = [c.name for c in ctx.command.commands] if isinstance(ctx.command, commands.Group) else []
+            subs = [c.name for c in ctx.command.commands]
             preview = ", ".join(f"`{s}`" for s in subs[:10])
             await ctx.reply(
                 f"Incomplete command. Usage: `{prefix}{group_name} <subcommand> [args]`"
@@ -949,11 +959,18 @@ async def on_message(message: discord.Message) -> None:
     if not (is_owner or granted_np):
         return
 
-    tokens = raw.split()
+        tokens = raw.split()
     if not tokens:
         return
     first_token = tokens[0].lower()
     root_cmd = bot.get_command(first_token)
+    if isinstance(root_cmd, commands.Group) and len(tokens) > 1:
+        sub_name = tokens[1].lower()
+        if root_cmd.get_command(sub_name) is not None:
+            rest = " ".join(tokens[2:])
+            message.content = f"{guild_prefix}{first_token} {sub_name}" + (f" {rest}" if rest else "")
+            await bot.process_commands(message)
+            return
     if root_cmd is not None:
         message.content = f"{guild_prefix}{raw}"
         await bot.process_commands(message)
