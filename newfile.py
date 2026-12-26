@@ -336,7 +336,11 @@ def register_catalog_commands(target_bot: commands.Bot) -> None:
                 sub_name = "_".join(parts[1:])
                 existing = target_bot.get_command(group_name)
                 if existing is None:
-                    group = commands.Group(name=group_name, case_insensitive=True)
+                    async def _group_callback(ctx: commands.Context, *, args: str = "", _g=group_name) -> None:
+                        if ctx.invoked_subcommand is None:
+                            await ctx.reply(f"Use a subcommand under `{_g}`" + (f" (args: `{args}`)" if args else ""))
+
+                    group = commands.group(name=group_name, case_insensitive=True)(_group_callback)
                     target_bot.add_command(group)
                 elif isinstance(existing, commands.Group):
                     group = existing
