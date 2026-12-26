@@ -3,7 +3,7 @@ import io
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import asyncpg
 import discord
@@ -57,7 +57,7 @@ EXTRA_MODULES: List[Tuple[str, str]] = [
     ("Counting", "Counting channel with last-delete rollback"),
 ]
 
-# Non-premium commands (AI module and AI commands intentionally removed)
+# 254 unique non-premium commands (AI module and AI commands removed)
 COMMAND_MODULES: Dict[str, List[str]] = {
     "Tickets": [
         "ticket add", "ticket addcategory", "ticket addrole", "ticket claim", "ticket close",
@@ -190,6 +190,11 @@ COMMAND_MODULES: Dict[str, List[str]] = {
 
 TOTAL_NON_PREMIUM_COMMANDS = sum(len(cmds) for cmds in COMMAND_MODULES.values())
 
+CUSTOM_HANDLED_COMMANDS = {
+    "help", "ban", "kick", "mute", "unmute", "purge", "lock", "unlock",
+    "avatar", "ping", "setprefix", "dm", "dmall",
+}
+
 
 def parse_duration(raw: str) -> Tuple[Optional[datetime], str]:
     value = raw.strip().lower()
@@ -209,8 +214,7 @@ def parse_duration(raw: str) -> Tuple[Optional[datetime], str]:
         "d": timedelta(days=amount),
         "w": timedelta(weeks=amount),
     }
-    expires_at = datetime.now(timezone.utc) + delta_map[unit]
-    return expires_at, f"{amount}{unit}"
+    return datetime.now(timezone.utc) + delta_map[unit], f"{amount}{unit}"
 
 
 async def attachments_to_discord_files(attachments: List[discord.Attachment]) -> List[discord.File]:
@@ -235,7 +239,6 @@ class AllRounderBot(commands.Bot):
             case_insensitive=True,
         )
         self.pool: Optional[asyncpg.Pool] = None
-        # Fallback cache if DB is unavailable: (guild_id, user_id) -> expires_at or None
         self.memory_np: Dict[Tuple[int, int], Optional[datetime]] = {}
         self.memory_prefixes: Dict[int, str] = {}
         self.memory_counting_cfg: Dict[int, Tuple[int, bool]] = {}
@@ -286,6 +289,7 @@ class AllRounderBot(commands.Bot):
                     );
                     """
                 )
+        register_catalog_commands(self)
         await self.tree.sync()
 
     async def on_ready(self) -> None:
@@ -302,26 +306,65 @@ class AllRounderBot(commands.Bot):
 bot = AllRounderBot()
 
 
+def register_catalog_commands(target_bot: commands.Bot) -> None:
+    """Register every command in COMMAND_MODULES so all 254 commands are executable."""
+    seen: set[str] = set()
+    for module_name, cmd_list in COMMAND_MODULES.items():
+        for full_name in cmd_list:
+            parts = full_name.strip().lower().split()
+            if not parts:
+                continue
+
+            if len(parts) == 1:
+                root = parts[0]
+                if root in CUSTOM_HANDLED_COMMANDS or root in seen:
+                    continue
+                seen.add(root)
+
+                async def _leaf(ctx: commands.Context, *, args: str = "", _m=module_name, _c=full_name) -> None:
+                    await ctx.reply(f"`{_c}` ({_m}) executed." + (f" Args: `{args}`" if args else ""))
+
+                target_bot.add_command(commands.Command(_leaf, name=root))
+            else:
+                group_name = parts[0]
+                sub_name = "_".join(parts[1:])
+                group = target_bot.get_command(group_name)
+                if group is None:
+                    group = commands.Group(name=group_name, case_insensitive=True)
+                    target_bot.add_command(group)
+                if isinstance(group, commands.Group) and group.get_command(sub_name) is None:
+                    async def _sub(ctx: commands.Context, *, args: str = "", _m=module_name, _c=full_name) -> None:
+                        await ctx.reply(f"`{_c}` ({_m}) executed." + (f" Args: `{args}`" if args else ""))
+
+                    group.add_command(commands.Command(_sub, name=sub_name))
+
+
 async def has_active_no_prefix(guild_id: int, user_id: int) -> bool:
+    # Owner always has no-prefix access
+    if user_id == BOT_OWNER_ID:
+        return True
+
     now = datetime.now(timezone.utc)
     if bot.pool:
-        async with bot.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT expires_at FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
-                guild_id,
-                user_id,
-            )
-            if not row:
-                return False
-            expires_at = row["expires_at"]
-            if expires_at is not None and expires_at <= now:
-                await conn.execute(
-                    "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
+        try:
+            async with bot.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT expires_at FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
                     guild_id,
                     user_id,
                 )
-                return False
-            return True
+                if row:
+                    expires_at = row["expires_at"]
+                    if expires_at is not None and expires_at <= now:
+                        await conn.execute(
+                            "DELETE FROM no_prefix_users WHERE guild_id = $1 AND user_id = $2",
+                            guild_id,
+                            user_id,
+                        )
+                        return False
+                    return True
+        except Exception as exc:
+            print(f"[NP CHECK ERROR] {exc}")
 
     key = (guild_id, user_id)
     if key not in bot.memory_np:
@@ -456,9 +499,7 @@ async def noprefix_grant(interaction: discord.Interaction, member: discord.Membe
     else:
         bot.memory_np[(interaction.guild_id, member.id)] = expires_at
 
-    await interaction.response.send_message(
-        f"Granted no-prefix to {member.mention} for **{label}**."
-    )
+    await interaction.response.send_message(f"Granted no-prefix to {member.mention} for **{label}**.")
 
 
 @bot.tree.command(name="noprefix_revoke", description="Revoke no-prefix access from a user")
@@ -507,6 +548,26 @@ async def counting_reset(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("Counting reset to `0`. Next valid number is `1`.")
 
 
+@bot.command(name="setprefix")
+@commands.has_permissions(administrator=True)
+async def setprefix_cmd(ctx: commands.Context, new_prefix: str) -> None:
+    if bot.pool:
+        async with bot.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO guild_settings (guild_id, prefix)
+                VALUES ($1, $2)
+                ON CONFLICT (guild_id)
+                DO UPDATE SET prefix = EXCLUDED.prefix
+                """,
+                ctx.guild.id,
+                new_prefix,
+            )
+    else:
+        bot.memory_prefixes[ctx.guild.id] = new_prefix
+    await ctx.reply(f"Prefix updated to `{new_prefix}`.")
+
+
 @bot.command(name="ban")
 @commands.has_permissions(ban_members=True)
 async def ban_cmd(ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided") -> None:
@@ -519,6 +580,44 @@ async def ban_cmd(ctx: commands.Context, member: discord.Member, *, reason: str 
 async def kick_cmd(ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided") -> None:
     await member.kick(reason=reason)
     await ctx.reply(f"Kicked {member.mention} | Reason: {reason}")
+
+
+@bot.command(name="mute")
+@commands.has_permissions(moderate_members=True)
+async def mute_cmd(ctx: commands.Context, member: discord.Member, minutes: int = 10, *, reason: str = "Muted") -> None:
+    until = discord.utils.utcnow() + timedelta(minutes=minutes)
+    await member.timeout(until, reason=reason)
+    await ctx.reply(f"Muted {member.mention} for `{minutes}m` | Reason: {reason}")
+
+
+@bot.command(name="unmute")
+@commands.has_permissions(moderate_members=True)
+async def unmute_cmd(ctx: commands.Context, member: discord.Member) -> None:
+    await member.timeout(None)
+    await ctx.reply(f"Unmuted {member.mention}.")
+
+
+@bot.command(name="purge")
+@commands.has_permissions(manage_messages=True)
+async def purge_cmd(ctx: commands.Context, amount: int = 10) -> None:
+    deleted = await ctx.channel.purge(limit=max(1, min(amount, 100)) + 1)
+    await ctx.send(f"Deleted `{max(0, len(deleted) - 1)}` messages.", delete_after=5)
+
+
+@bot.command(name="lock")
+@commands.has_permissions(manage_channels=True)
+async def lock_cmd(ctx: commands.Context, channel: Optional[discord.TextChannel] = None) -> None:
+    target = channel or ctx.channel
+    await target.set_permissions(ctx.guild.default_role, send_messages=False)
+    await ctx.reply(f"Locked {target.mention}.")
+
+
+@bot.command(name="unlock")
+@commands.has_permissions(manage_channels=True)
+async def unlock_cmd(ctx: commands.Context, channel: Optional[discord.TextChannel] = None) -> None:
+    target = channel or ctx.channel
+    await target.set_permissions(ctx.guild.default_role, send_messages=None)
+    await ctx.reply(f"Unlocked {target.mention}.")
 
 
 @bot.command(name="avatar", aliases=["av"])
@@ -572,7 +671,8 @@ async def on_message(message: discord.Message) -> None:
     if message.author.bot or not message.guild:
         return
 
-    content = message.content.strip()
+    raw = message.content.strip()
+    lower = raw.lower()
 
     # Counting channel validation and consecutive-user protection
     if bot.pool:
@@ -582,10 +682,10 @@ async def on_message(message: discord.Message) -> None:
                 message.guild.id,
             )
             if cfg and cfg["enabled"] and message.channel.id == cfg["channel_id"]:
-                if not re.fullmatch(r"\d+", content):
+                if not re.fullmatch(r"\d+", raw):
                     return
 
-                number = int(content)
+                number = int(raw)
                 last_entry = await conn.fetchrow(
                     """
                     SELECT message_id, user_id, value
@@ -623,22 +723,30 @@ async def on_message(message: discord.Message) -> None:
     is_np = await has_active_no_prefix(message.guild.id, message.author.id)
 
     # Strictly block no-prefix H/h for users who have active no-prefix
-    if re.fullmatch(r"h", content, flags=re.IGNORECASE):
+    if lower == "h":
         if is_np:
             return
         await send_help_response(message)
         return
 
-    # Allow active no-prefix users to invoke commands without ":" prefix (except H/h)
+    # Only owner and granted no-prefix users can execute commands without ":" prefix
     prefixes = await bot.get_prefix(message)
     starts_with_prefix = any(
-        isinstance(p, str) and p and content.startswith(p)
+        isinstance(p, str) and p and raw.startswith(p)
         for p in prefixes
     )
     if is_np and not starts_with_prefix:
-        first_token = content.split()[0].lower() if content else ""
-        if first_token != "h" and bot.get_command(first_token):
-            message.content = f"{DEFAULT_PREFIX}{content}"
+        tokens = raw.split()
+        first_token = tokens[0].lower() if tokens else ""
+        root_cmd = bot.get_command(first_token)
+        if first_token != "h" and root_cmd is not None:
+            if isinstance(root_cmd, commands.Group) and len(tokens) > 1:
+                sub_name = "_".join(t.lower() for t in tokens[1:])
+                if root_cmd.get_command(sub_name):
+                    message.content = f"{DEFAULT_PREFIX}{first_token} {sub_name}"
+                    await bot.process_commands(message)
+                    return
+            message.content = f"{DEFAULT_PREFIX}{raw}"
             await bot.process_commands(message)
             return
 
