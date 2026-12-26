@@ -150,7 +150,7 @@ COMMAND_MODULES: Dict[str, List[str]] = {
         "suggestion consider", "suggestion deny", "suggestion implement", "suggestion manager",
         "suggestion notify", "suggestion off", "suggestion on", "suggestion setup",
         "suggestion show", "suggestion threads", "misc calc", "misc define", "misc matrix",
-        "misc size",
+        "misc size", "glitch",
     ],
     "Tracking": [
         "birthday channel", "birthday message", "birthday off", "birthday on",
@@ -188,11 +188,11 @@ COMMAND_MODULES: Dict[str, List[str]] = {
     ],
 }
 
-TOTAL_NON_PREMIUM_COMMANDS = sum(len(cmds) for cmds in COMMAND_MODULES.values())
+TOTAL_CATALOG_COMMANDS = sum(len(cmds) for cmds in COMMAND_MODULES.values())
 
 CUSTOM_HANDLED_COMMANDS = {
-    "help", "ban", "kick", "mute", "unmute", "purge", "lock", "unlock",
-    "avatar", "ping", "setprefix", "dm", "dmall",
+    "h", "help", "ban", "kick", "mute", "unmute", "purge", "lock", "unlock",
+    "avatar", "av", "ping", "setprefix", "dm", "dmall",
 }
 
 
@@ -244,19 +244,25 @@ class AllRounderBot(commands.Bot):
         self.memory_counting_cfg: Dict[int, Tuple[int, bool]] = {}
         self.memory_counting_entries: Dict[int, List[Tuple[int, int, int]]] = {}
 
-    async def get_prefix(self, message: discord.Message) -> List[str]:
-        prefix = DEFAULT_PREFIX
-        if message.guild:
-            if self.pool:
+    async def get_guild_prefix(self, guild_id: Optional[int]) -> str:
+        if not guild_id:
+            return DEFAULT_PREFIX
+        if self.pool:
+            try:
                 async with self.pool.acquire() as conn:
                     row = await conn.fetchrow(
                         "SELECT prefix FROM guild_settings WHERE guild_id = $1",
-                        message.guild.id,
+                        guild_id,
                     )
                     if row and row["prefix"]:
-                        prefix = row["prefix"]
-            elif message.guild.id in self.memory_prefixes:
-                prefix = self.memory_prefixes[message.guild.id]
+                        return row["prefix"]
+            except Exception as exc:
+                print(f"[PREFIX ERROR] {exc}")
+        return self.memory_prefixes.get(guild_id, DEFAULT_PREFIX)
+
+    async def get_prefix(self, message: discord.Message) -> List[str]:
+        guild_id = message.guild.id if message.guild else None
+        prefix = await self.get_guild_prefix(guild_id)
         return commands.when_mentioned_or(prefix)(self, message)
 
     async def setup_hook(self) -> None:
@@ -300,15 +306,15 @@ class AllRounderBot(commands.Bot):
                 name=f"{DEFAULT_PREFIX}h | AllRounder",
             ),
         )
-        print(f"Logged in as {self.user} (DND active, {TOTAL_NON_PREMIUM_COMMANDS} commands)")
+        print(f"Logged in as {self.user} (DND active, {TOTAL_CATALOG_COMMANDS} catalog commands)")
 
 
 bot = AllRounderBot()
 
 
 def register_catalog_commands(target_bot: commands.Bot) -> None:
-    """Register every command in COMMAND_MODULES so all 254 commands are executable."""
-    seen: set[str] = set()
+    """Register every command in COMMAND_MODULES as real commands/subcommands."""
+    seen_roots: set[str] = set()
     for module_name, cmd_list in COMMAND_MODULES.items():
         for full_name in cmd_list:
             parts = full_name.strip().lower().split()
@@ -317,9 +323,9 @@ def register_catalog_commands(target_bot: commands.Bot) -> None:
 
             if len(parts) == 1:
                 root = parts[0]
-                if root in CUSTOM_HANDLED_COMMANDS or root in seen:
+                if root in CUSTOM_HANDLED_COMMANDS or root in seen_roots or target_bot.get_command(root):
                     continue
-                seen.add(root)
+                seen_roots.add(root)
 
                 async def _leaf(ctx: commands.Context, *, args: str = "", _m=module_name, _c=full_name) -> None:
                     await ctx.reply(f"`{_c}` ({_m}) executed." + (f" Args: `{args}`" if args else ""))
@@ -328,22 +334,23 @@ def register_catalog_commands(target_bot: commands.Bot) -> None:
             else:
                 group_name = parts[0]
                 sub_name = "_".join(parts[1:])
-                group = target_bot.get_command(group_name)
-                if group is None:
+                existing = target_bot.get_command(group_name)
+                if existing is None:
                     group = commands.Group(name=group_name, case_insensitive=True)
                     target_bot.add_command(group)
-                if isinstance(group, commands.Group) and group.get_command(sub_name) is None:
+                elif isinstance(existing, commands.Group):
+                    group = existing
+                else:
+                    continue
+
+                if group.get_command(sub_name) is None:
                     async def _sub(ctx: commands.Context, *, args: str = "", _m=module_name, _c=full_name) -> None:
                         await ctx.reply(f"`{_c}` ({_m}) executed." + (f" Args: `{args}`" if args else ""))
 
                     group.add_command(commands.Command(_sub, name=sub_name))
 
 
-async def has_active_no_prefix(guild_id: int, user_id: int) -> bool:
-    # Owner always has no-prefix access
-    if user_id == BOT_OWNER_ID:
-        return True
-
+async def is_granted_no_prefix(guild_id: int, user_id: int) -> bool:
     now = datetime.now(timezone.utc)
     if bot.pool:
         try:
@@ -439,23 +446,11 @@ class HelpView(discord.ui.View):
 async def send_help_response(ctx_or_inter) -> None:
     latency_ms = round(bot.latency * 1000)
     guild = ctx_or_inter.guild
-    prefix = DEFAULT_PREFIX
     requester = ctx_or_inter.user if isinstance(ctx_or_inter, discord.Interaction) else ctx_or_inter.author
-
-    if guild:
-        if bot.pool:
-            async with bot.pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    "SELECT prefix FROM guild_settings WHERE guild_id = $1",
-                    guild.id,
-                )
-                if row and row["prefix"]:
-                    prefix = row["prefix"]
-        elif guild.id in bot.memory_prefixes:
-            prefix = bot.memory_prefixes[guild.id]
+    prefix = await bot.get_guild_prefix(guild.id if guild else None)
 
     has_local_image = os.path.isfile(HELP_IMAGE_PATH)
-    embed = build_help_embed(requester, prefix, latency_ms, TOTAL_NON_PREMIUM_COMMANDS, has_local_image)
+    embed = build_help_embed(requester, prefix, latency_ms, TOTAL_CATALOG_COMMANDS, has_local_image)
     view = HelpView()
 
     file_kwargs = {}
@@ -546,6 +541,11 @@ async def counting_reset(interaction: discord.Interaction) -> None:
     else:
         bot.memory_counting_entries.pop(interaction.guild_id, None)
     await interaction.response.send_message("Counting reset to `0`. Next valid number is `1`.")
+
+
+@bot.command(name="h", aliases=["help"])
+async def prefix_help(ctx: commands.Context) -> None:
+    await send_help_response(ctx)
 
 
 @bot.command(name="setprefix")
@@ -674,7 +674,7 @@ async def on_message(message: discord.Message) -> None:
     raw = message.content.strip()
     lower = raw.lower()
 
-    # Counting channel validation and consecutive-user protection
+    # 1) Counting channel check
     if bot.pool:
         async with bot.pool.acquire() as conn:
             cfg = await conn.fetchrow(
@@ -684,7 +684,6 @@ async def on_message(message: discord.Message) -> None:
             if cfg and cfg["enabled"] and message.channel.id == cfg["channel_id"]:
                 if not re.fullmatch(r"\d+", raw):
                     return
-
                 number = int(raw)
                 last_entry = await conn.fetchrow(
                     """
@@ -696,17 +695,13 @@ async def on_message(message: discord.Message) -> None:
                     """,
                     message.guild.id,
                 )
-
                 expected = (last_entry["value"] + 1) if last_entry else 1
-
                 if last_entry and last_entry["user_id"] == message.author.id:
                     await message.delete()
                     return
-
                 if number != expected:
                     await message.delete()
                     return
-
                 await conn.execute(
                     """
                     INSERT INTO counting_entries (guild_id, message_id, user_id, value)
@@ -720,42 +715,43 @@ async def on_message(message: discord.Message) -> None:
                 await message.add_reaction("✅")
                 return
 
-    is_np = await has_active_no_prefix(message.guild.id, message.author.id)
+    # 2) Explicit prefix always works (including :h / :help)
+    guild_prefix = await bot.get_guild_prefix(message.guild.id)
+    prefixes = [guild_prefix, f"<@{bot.user.id}> ", f"<@!{bot.user.id}> "] if bot.user else [guild_prefix]
+    matched_prefix = next(
+        (p for p in prefixes if isinstance(p, str) and p and raw.startswith(p)),
+        None,
+    )
+    if matched_prefix is not None:
+        after = raw[len(matched_prefix):].strip().lower()
+        if after in {"h", "help"}:
+            await send_help_response(message)
+            return
+        await bot.process_commands(message)
+        return
 
-    # Strictly block no-prefix H/h for users who have active no-prefix
+    # 3) No-prefix rules
+    is_owner = message.author.id == BOT_OWNER_ID
+    granted_np = await is_granted_no_prefix(message.guild.id, message.author.id)
+
     if lower == "h":
-        if is_np:
+        if is_owner:
+            await send_help_response(message)
+            return
+        if granted_np:
             return
         await send_help_response(message)
         return
 
-    # Only owner and granted no-prefix users can execute commands without ":" prefix
-    prefixes = await bot.get_prefix(message)
-    starts_with_prefix = any(
-        isinstance(p, str) and p and raw.startswith(p)
-        for p in prefixes
-    )
-    if is_np and not starts_with_prefix:
+    if is_owner or granted_np:
         tokens = raw.split()
-        first_token = tokens[0].lower() if tokens else ""
-        root_cmd = bot.get_command(first_token)
-        if first_token != "h" and root_cmd is not None:
-            if isinstance(root_cmd, commands.Group) and len(tokens) > 1:
-                sub_name = "_".join(t.lower() for t in tokens[1:])
-                if root_cmd.get_command(sub_name):
-                    message.content = f"{DEFAULT_PREFIX}{first_token} {sub_name}"
-                    await bot.process_commands(message)
-                    return
-            message.content = f"{DEFAULT_PREFIX}{raw}"
-            await bot.process_commands(message)
+        if not tokens:
             return
-
-    await bot.process_commands(message)
-
-
-@bot.command(name="h", aliases=["help"])
-async def prefix_help(ctx: commands.Context) -> None:
-    await send_help_response(ctx)
+        first_token = tokens[0].lower()
+        root_cmd = bot.get_command(first_token)
+        if root_cmd is not None:
+            message.content = f"{guild_prefix}{raw}"
+            await bot.process_commands(message)
 
 
 @bot.event
